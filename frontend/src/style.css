@@ -9,10 +9,16 @@
       "PingFang SC", "Microsoft YaHei", "Helvetica Neue", sans-serif;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
+    -webkit-tap-highlight-color: transparent;
     color: theme('colors.slate.800');
+    caret-color: theme('colors.indigo.600');
+    accent-color: theme('colors.indigo.600');
     /* Numbers appear in tables, quantities, counters everywhere — align them in columns. */
     font-variant-numeric: tabular-nums;
+    scrollbar-width: thin;
+    scrollbar-color: theme('colors.slate.300') transparent;
   }
+  ::selection { background: theme('colors.indigo.200'); color: theme('colors.slate.900'); }
   /* One consistent, quiet focus ring across every interactive element (a11y baseline). */
   :focus-visible {
     outline: 2px solid theme('colors.indigo.500');
@@ -29,39 +35,108 @@
 }
 
 @layer components {
-  /* ---- Buttons: full state vocabulary (default / hover / active / focus / disabled) ---- */
+  /* ---- 按钮: 一屏只有一个 primary, 其余用 secondary / ghost ----
+     --tap 是触控命中区下限: 手指 44px, 鼠标 38px。 */
+  :root {
+    --tap: 38px;
+    --bar: calc(57px + env(safe-area-inset-top));                                  /* 顶栏高度(含下边线), 粘住的东西从它下面开始 */
+    --page: calc(100vh - var(--bar) - 2rem - env(safe-area-inset-bottom));         /* 顶栏以下、去掉上下留白的一屏高 */
+  }
+  @supports (height: 100dvh) { :root { --page: calc(100dvh - var(--bar) - 2rem - env(safe-area-inset-bottom)); } }
+  @media (pointer: coarse) { :root { --tap: 44px; } }
+
   .btn {
-    @apply inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-medium
+    @apply inline-flex items-center justify-center gap-1.5 px-3.5 rounded-lg text-sm font-medium whitespace-nowrap
            transition-colors duration-150 select-none
-           disabled:opacity-50 disabled:pointer-events-none
-           focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/50 focus-visible:ring-offset-1;
+           disabled:opacity-45 disabled:pointer-events-none;
+    min-height: var(--tap);
   }
-  /* Primary stays a confident near-black — restrained, premium, coherent with the app chrome. */
-  .btn-primary   { @apply bg-slate-900 text-white shadow-sm hover:bg-slate-800 active:bg-slate-950; }
-  .btn-secondary { @apply bg-white border border-slate-300 text-slate-800 shadow-sm hover:bg-slate-50 hover:border-slate-400 active:bg-slate-100; }
-  .btn-danger    { @apply bg-red-600 text-white shadow-sm hover:bg-red-500 active:bg-red-700; }
-  .btn-ghost     { @apply text-slate-600 hover:bg-slate-100 hover:text-slate-900; }
-  /* Accent action — for the rare truly-primary CTA (record, confirm) that should read as the app's voice. */
-  .btn-accent    { @apply bg-indigo-600 text-white shadow-sm hover:bg-indigo-500 active:bg-indigo-700; }
-  /* 触控命中区下限。主力设备是 iPad —— .btn 的 px-3.5 py-2 配 text-xs 只有约 36×32px,
-     图标按钮没有文字撑宽, 手指按不准。44px 是可靠命中的最小值。 */
-  .btn-touch     { @apply min-w-[44px] min-h-[44px]; }
+  .btn-primary   { @apply bg-slate-900 text-white hover:bg-slate-700 active:bg-slate-950; }
+  .btn-secondary { @apply bg-white border border-slate-300 text-slate-800 hover:bg-slate-50 hover:border-slate-400 active:bg-slate-100; }
+  .btn-ghost     { @apply text-slate-600 hover:bg-slate-100 hover:text-slate-900 active:bg-slate-200; }
+  .btn-danger    { @apply text-red-700 hover:bg-red-50 active:bg-red-100; }
+  .btn-icon      { @apply px-0; width: var(--tap); }
 
-  /* ---- Form controls ---- */
+  /* ---- 分段切换 ---- */
+  .seg { @apply inline-flex gap-0.5 p-0.5 rounded-lg bg-slate-200/70; }
+  .seg > button {
+    @apply inline-flex items-center justify-center gap-1.5 px-3 rounded-md text-sm font-medium text-slate-600 whitespace-nowrap
+           transition-colors duration-150 select-none hover:text-slate-900 disabled:opacity-45;
+    min-height: calc(var(--tap) - 4px);
+  }
+  .seg > button[aria-pressed="true"] { @apply bg-white text-slate-900; box-shadow: 0 1px 2px rgb(27 26 25 / .14); }
+
+  /* ---- 表单 ---- */
   .input {
-    @apply w-full px-3 py-2 rounded-lg bg-white border border-slate-300 text-slate-900
-           placeholder:text-slate-400 transition duration-150
-           focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/25
-           disabled:bg-slate-50 disabled:text-slate-400 disabled:cursor-not-allowed;
+    @apply w-full px-3 rounded-lg bg-white border border-slate-300 text-sm text-slate-900
+           placeholder:text-slate-500 transition-colors duration-150
+           hover:border-slate-400 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/25
+           disabled:bg-slate-50 disabled:text-slate-500 disabled:cursor-not-allowed;
+    min-height: var(--tap);
+  }
+  textarea.input { @apply py-2 leading-relaxed; }
+  /* iOS 对小于 16px 的输入框会自动放大整页 */
+  @media (pointer: coarse) { .input { font-size: 16px; } }
+  .field { @apply block mb-1 text-[13px] font-medium text-slate-600; }
+  .hint  { @apply text-[13px] leading-relaxed text-slate-500; }
+  .check { @apply flex items-center gap-2.5 text-sm text-slate-800 select-none cursor-pointer; min-height: var(--tap); }
+  .check > :is([type=checkbox], [type=radio]) { @apply w-[18px] h-[18px] flex-none; }
+
+  /* ---- 折叠的一节: <details class="fold"><summary>标题<Icon name="down" /></summary>…</details> ---- */
+  .fold > summary {
+    @apply flex items-center justify-between gap-3 text-sm font-medium text-slate-700 select-none cursor-pointer
+           transition-colors duration-150 hover:text-slate-900;
+    min-height: calc(var(--tap) + 8px); list-style: none;
+  }
+  .fold > summary::-webkit-details-marker { display: none; }
+  .fold > summary > svg:last-child { @apply flex-none text-slate-500; transition: transform .15s; }
+  .fold[open] > summary > svg:last-child { transform: rotate(180deg); }
+
+  /* ---- 面 ---- */
+  .card { @apply bg-white rounded-xl border border-slate-200; }
+
+  /* ---- 弹出菜单 ---- */
+  .menu { @apply fixed z-30 block min-w-[208px] rounded-xl bg-white border border-slate-200 p-1; box-shadow: 0 8px 24px -6px rgb(27 26 25 / .22); }
+  .menu > button, .menu > a, .menu > label {
+    @apply w-full flex items-center gap-2.5 px-3 rounded-lg text-sm text-left text-slate-800 cursor-pointer
+           transition-colors duration-150 hover:bg-slate-100 active:bg-slate-200 disabled:opacity-45 disabled:pointer-events-none;
+    min-height: var(--tap);
   }
 
-  /* ---- Surfaces ---- */
-  /* Layered soft shadow instead of a single flat one — reads as elevation, not a drop line. */
-  .card { @apply bg-white rounded-xl border border-slate-200; box-shadow: 0 1px 2px rgb(15 23 42 / .04), 0 6px 20px -12px rgb(15 23 42 / .12); }
+  /* ---- 侧滑面板: 宽屏从右侧, 窄屏从底部 ---- */
+  .sheet {
+    @apply fixed !m-0 p-0 border-0 bg-white text-slate-800 overflow-hidden focus:outline-none;
+    top: 0; right: 0; bottom: 0; left: auto;            /* 不用 inset: iPadOS 14.4 以前不认 */
+    z-index: 40;                                        /* 退化成普通面板时要盖住顶栏 */
+    width: min(440px, 100vw); max-width: none; height: 100%; max-height: none;
+    padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom);
+    box-shadow: -8px 0 32px -8px rgb(27 26 25 / .25);
+    animation: sheet-in .2s cubic-bezier(.2, .8, .3, 1);
+  }
+  .sheet:not([open]) { display: none; }
+  .sheet::backdrop, .sheet-scrim { background: rgb(27 26 25 / .32); animation: fade-in .2s ease-out; }
+  .sheet-scrim { @apply fixed inset-0; z-index: 40; }
+  @media (max-width: 639px) {
+    .sheet {
+      top: auto; left: 0; width: 100vw; height: auto; max-height: 90%; padding-top: 0;
+      border-radius: 16px 16px 0 0; animation-name: sheet-up;
+    }
+    .sheet > div { max-height: 90vh; max-height: 90dvh; }
+  }
+  @keyframes sheet-in { from { transform: translateX(100%); } }
+  @keyframes sheet-up { from { transform: translateY(100%); } }
+  @keyframes fade-in { from { opacity: 0; } }
 
-  /* ---- Text bits ---- */
-  .label { @apply text-xs font-medium text-slate-500 uppercase tracking-wide; }
-  .tag   { @apply inline-flex items-center text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-medium; }
+  /* 设置页底部有保存条、3D 画面底下有一排摆放按钮时, 提示条让到它们上面 (不认 :has 的旧浏览器照旧贴底) */
+  :root:has(.savebar) { --toast-lift: 4rem; }
+  :root:has(.scene-bar) { --toast-lift: 5rem; }
+
+  /* ---- 小件 ---- */
+  .tag { @apply inline-flex items-center gap-1 text-xs leading-5 px-2 rounded-full bg-slate-100 text-slate-700 font-medium whitespace-nowrap; }
+  .link { @apply text-indigo-700 underline underline-offset-4 decoration-indigo-300 hover:decoration-indigo-700; }
+  /* 加载占位 */
+  .skeleton { @apply rounded-md bg-slate-200/80; animation: skeleton 1.2s ease-in-out infinite alternate; }
+  @keyframes skeleton { from { opacity: .55; } to { opacity: 1; } }
 }
 
 /* Hide scrollbar on horizontal-scroll bars (toolbar, tab strip on iPad) — keeps the

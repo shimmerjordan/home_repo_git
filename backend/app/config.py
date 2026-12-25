@@ -23,7 +23,8 @@ class LLMConfig(BaseModel):
     # Anthropic (Claude) 专用。Claude 新家族 (Opus 4.7+/Sonnet 5/Fable 5) 已移除
     # temperature/top_p/top_k (传了直接 400), 关键参数只有 model + thinking(mode) + effort。
     # 留空 = 不传该字段, 由模型用自身默认 —— 兼容所有 Claude 版本 (老模型如 Haiku 4.5 不认 adaptive/effort)。
-    thinking: str = Field(default="", description='Claude thinking mode: "" (不传) | "adaptive" | "disabled"')
+    # 例外: thinking="disabled" 在 openai 格式下也管用 (qwen3、DeepSeek、GLM 等会思考的模型, 见 client._NO_THINKING)。
+    thinking: str = Field(default="", description='thinking mode: "" (不传) | "adaptive" (仅 Claude) | "disabled"')
     effort: str = Field(default="", description='Claude effort: "" (不传) | low | medium | high | xhigh | max')
     timeout: int = Field(default=60, ge=5, le=300)
     # Some providers (Ollama old versions, certain inference servers) don't support tool calling.
@@ -43,9 +44,16 @@ class LLMConfig(BaseModel):
 class VoiceConfig(BaseModel):
     wake_words: list[str] = Field(default_factory=lambda: ["小库", "小仓", "管家"])
     confidence_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+    # 谁来把话听成字。auto = 本机模型 (services/stt.py) 就绪就用它, 不行再用 Whisper 服务,
+    # 都没有才用浏览器自带的。写错的值当 auto (见 ConfigStore._migrate), 不能让整份配置作废。
+    stt: str = Field(default="auto", description="auto | local | whisper | browser")
+    # 语音页"可以这样说"里的句子。空 = 按家里现有的东西自动出。
+    phrases: list[str] = Field(default_factory=list)
+    # 听完先念一遍"你说的是…对吗"。以前默认开, 是因为 Whisper small 十句错三句; 现在默认关:
+    # 改数据之前本来就有方案要确认, 查东西听错了重说一句比每次都等一句确认快得多。
     confirm_before_llm: bool = Field(
-        default=True,
-        description="发送给 LLM 前先口头确认识别文本是否正确,节省 token",
+        default=False,
+        description="发送之前先口头确认识别文本是否正确",
     )
     # 落库前先让人过一遍。AI 的物品匹配会出错 —— 说"存入洗发水"而库里只有"洗手液"时,
     # 老流程直接给洗手液加库存, 用户看到的只是一句汇总话术。打开这个开关后, 所有会改数据的
@@ -130,9 +138,15 @@ class WebDAVConfig(BaseModel):
     keep_monthly: int = Field(default=6, ge=0, le=120)
 
 
+class EnrichConfig(BaseModel):
+    """自动补全物品缺的信息 (分类、别名、标签)。只填空着的, 不改已经填的。"""
+    auto: bool = Field(default=True, description="新登记或导入的物品自动补")
+
+
 class AppConfig(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     voice: VoiceConfig = Field(default_factory=VoiceConfig)
+    enrich: EnrichConfig = Field(default_factory=EnrichConfig)
     dingtalk: DingTalkConfig = Field(default_factory=DingTalkConfig)
     telegram: TelegramConfig = Field(default_factory=TelegramConfig)
     feishu: FeishuConfig = Field(default_factory=FeishuConfig)
@@ -142,6 +156,8 @@ class AppConfig(BaseModel):
 # 低于这个值的 max_tokens 一定会截断带思考模型的多物品输出, 载入时强制抬高。
 MIN_SANE_MAX_TOKENS = 2048
 DEFAULT_MAX_TOKENS = 4096
+
+STT_CHOICES = ("auto", "local", "whisper", "browser")
 
 
 class ConfigStore:
@@ -164,6 +180,20 @@ class ConfigStore:
                 f"(过小会截断多物品的 tool 调用, operations 会整个丢空)"
             )
             cfg.llm.max_tokens = DEFAULT_MAX_TOKENS
+        if cfg.voice.stt not in STT_CHOICES:
+            notes.append(f"voice.stt {cfg.voice.stt!r} → auto (不认识的取值)")
+            cfg.voice.stt = "auto"
+        return notes
+
+    @staticmethod
+    def _migrate_file(cfg: AppConfig, data: dict) -> list[str]:
+        """只对旧文件做一次的改动: 靠"文件里还没有这个键"认出旧文件, 存过一次就不会再来,
+        所以用户之后自己改回去的值不会被又一次盖掉。"""
+        notes: list[str] = []
+        voice = data.get("voice")
+        if isinstance(voice, dict) and "stt" not in voice and cfg.voice.confirm_before_llm:
+            cfg.voice.confirm_before_llm = False
+            notes.append("voice.confirm_before_llm True → False (听完直接处理; 设置 → 语音 里可以开回来)")
         return notes
 
     def _load(self) -> AppConfig:
@@ -171,14 +201,20 @@ class ConfigStore:
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
                 cfg = AppConfig(**data)
-                notes = self._migrate(cfg)
+                notes = self._migrate(cfg) + self._migrate_file(cfg, data)
                 if notes:
                     for n in notes:
                         print(f"[config] 自动迁移: {n}", flush=True)
                     self._save(cfg)
                 return cfg
-            except Exception:
-                pass
+            except Exception as exc:
+                # 下面会用默认值重写这个文件。里面有模型密钥和备份口令, 先留一份再写。
+                kept = self.path.with_suffix(".bad.json")
+                try:
+                    kept.write_bytes(self.path.read_bytes())
+                    print(f"[config] {self.path} 读不懂 ({type(exc).__name__}), 原文件留在 {kept}", flush=True)
+                except OSError:
+                    pass
         cfg = AppConfig()
         self._save(cfg)
         return cfg

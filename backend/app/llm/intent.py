@@ -1,6 +1,8 @@
 """Voice-text → structured intent → DB action.
 
 Pipeline:
+  0. Try to answer without a model: plain sentences (quick.py), "what's in X" (needs.py),
+     everyday situations (situations.py). Milliseconds, and it still works when the model is down.
   1. Build a compact inventory summary scoped to the query.
   2. Ask the LLM (via OpenAI-compatible chat) to choose an intent + parameters.
      Prefer tool-calling; fall back to JSON mode for providers that don't support tools.
@@ -11,19 +13,22 @@ from __future__ import annotations
 import logging
 import re
 import uuid
-from datetime import datetime
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from sqlalchemy.orm import Session
 
 from .. import models
 from ..config import AppConfig
-from ..services.inventory import apply_quantity_delta, location_path, search_items
+from ..services import inventory
+from ..services.inventory import Places, location_path, mentions, name_key, record_stock_change, search_items
 from ..services.logbuffer import app_log
+from ..services.risk import undecided
 from ..services.summary import build_summary
 
 log = logging.getLogger("storage.intent")
+from . import needs, quick, situations
 from .client import LLMClient, LLMError, LLMTruncated
+from .lexicon import Lexicon
 
 
 SYSTEM_PROMPT = """你是家庭仓储管家的语义解析器, 同时要给出温暖、口语化的中文回答。
@@ -257,9 +262,9 @@ _CN_NUM = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
 # 否定: 只处理"整句里明确不要某个东西"这种情形。条件句 ("如果没有就…")
 # 和指代 ("把它放回去") 不在范围内 —— 那需要多轮上下文, 是另一件事。
 NEGATION_HINTS = re.compile(r"别|不要|不用|除了|甭")
-# "别忘/别客气"这类是习语, "不用的/不要的"这类是定语 (形容物品本身), 都不是
+# "别忘/别客气"这类是习语, "别针"是东西, "不用的/不要的"这类是定语 (形容物品本身), 都不是
 # "不要这个物品"。误判的代价是静默丢掉用户真正要做的操作, 比漏判严重得多。
-_NEG_FALSE_FRIENDS = re.compile(r"别忘|别客气|不用谢|不用管")
+_NEG_FALSE_FRIENDS = re.compile(r"别忘|别客气|不用谢|不用管|不要紧|别针|特别|分别|别人")
 _NEG_ATTRIBUTIVE = re.compile(r"(别|不要|不用|甭)的")
 
 
@@ -334,6 +339,25 @@ def _quantity_from_text(utterance: str, item_name: str, given: int | None) -> in
     return max(1, best or 1)
 
 
+def _told_about(utterance: str, name: str, names: list[str]) -> dict[str, Any]:
+    """这样东西说没说几件 (counted), 是怎么放下的 (how, 见 quick.manner)。
+
+    names 是这句话里的全部物品名和位置名, 先盖住: "补胎工具包"里的"补"、"3个抽屉柜"里的数都不算。
+    只看它自己那个分句; 没提到任何东西的分句 ("超市买的, 牛奶放冰箱") 说的是整件事, 也看。
+    """
+    text = said = utterance or ""
+    for n in sorted({n for n in (*names, name) if n}, key=len, reverse=True):
+        text = text.replace(n, "\0" * len(n))
+    at, start, mine, rest = said.find(name) if name else -1, 0, [], []
+    for a, b in [*(m.span() for m in _CLAUSE_SPLIT.finditer(text)), (len(text), len(text))]:
+        if at < 0 or start <= at < a:
+            mine.append(text[start:a])
+        elif "\0" not in text[start:a]:
+            rest.append(text[start:a])
+        start = b
+    return {"counted": any(map(quick.says_count, mine)), "how": next(filter(None, map(quick.manner, mine + rest)), "")}
+
+
 def _is_negated(utterance: str, item_name: str) -> bool:
     """物品名前面 6 个字以内出现否定词 —— "拿卷尺, 别拿螺丝刀" 里只有螺丝刀被否定。
 
@@ -380,6 +404,7 @@ def _op_from_parsed(parsed: dict[str, Any]) -> dict[str, Any] | None:
         "location_name": parsed.get("location_name"),
         "quantity": _coerce_int(parsed.get("quantity")),
         "force_new": bool(parsed.get("force_new")),
+        **{k: parsed[k] for k in ("counted", "how") if k in parsed},
     }
 
 
@@ -414,6 +439,8 @@ def _normalize_operations(parsed: dict[str, Any], utterance: str = "") -> list[d
     dropped: list[Any] = []
     seen: set[tuple] = set()
     sentence_force_new = _looks_force_new(utterance)
+    names = [str(raw.get(k) or "") for raw in parsed.get("operations") or [] if isinstance(raw, dict)
+             for k in ("item_name", "location_name")]
     for raw in parsed.get("operations") or []:
         if not isinstance(raw, dict):
             dropped.append(raw)
@@ -433,6 +460,10 @@ def _normalize_operations(parsed: dict[str, Any], utterance: str = "") -> list[d
                                             _coerce_int(raw.get("quantity"))),
             "force_new": bool(raw.get("force_new")),
         }
+        # 本地通道自己就知道, 模型给的 1 分不出是说了"一个"还是没说。
+        op.update(_told_about(utterance, op["item_name"] or "", names))
+        op.update({k: raw[k] for k, kind in (("counted", bool), ("how", str)) if isinstance(raw.get(k), kind)})
+        op["counted"] = op["counted"] or op["quantity"] > 1
         # create_item 本身就是"建一条新的", 语义上等价于 force_new。
         if op["intent"] == "create_item":
             op["force_new"] = True
@@ -507,26 +538,15 @@ def _resolve_location(
 ) -> tuple[int | None, list[models.Location]]:
     """把 location_id / location_name 解析成真实 Location id。
 
-    返回 (命中id, 歧义候选)。规则: 精确名 (大小写不敏感) 直接胜出; 没有精确名时
-    收集**全部**子串候选 —— 恰好一个就用它, 多个就一个都不选, 把候选交回给调用方
-    让用户挑。老实现取第一个子串命中, "书桌1"会静默落到"书桌10"上。
+    返回 (命中id, 歧义候选)。对得上的恰好一个就用它, 多个就一个都不选, 把候选交回给调用方
+    让用户挑 (两个房间各有一个"柜子"也是这样)。怎么算对得上见 Places.resolve。
     """
     if ref.get("location_id"):
         loc = db.get(models.Location, ref["location_id"])
         if loc:
             return loc.id, []
-    name = (ref.get("location_name") or "").strip()
-    if not name:
-        return None, []
-    name_lower = name.lower()
-    candidates: list[models.Location] = []
-    for loc in _all_locations(db):
-        ln = (loc.name or "").lower()
-        if ln == name_lower:
-            return loc.id, []
-        if (name_lower in ln or ln in name_lower
-                or name_lower in location_path(loc).lower()):
-            candidates.append(loc)
+    name = name_key(ref.get("location_name"))
+    candidates = Places(_all_locations(db)).resolve(name)
     if len(candidates) == 1:
         return candidates[0].id, []
     if candidates:
@@ -542,24 +562,117 @@ TRUNCATION_RETRY_FACTOR = 4
 TRUNCATION_RETRY_CAP = 16384
 
 
-async def parse_intent(text: str, db: Session, cfg: AppConfig) -> dict[str, Any]:
-    """解析一次意图。遇到输出被 max_tokens 截断时用更大的预算重试一次。
+async def _ask(call: Callable[[int | None], Awaitable[dict[str, Any]]],
+               text: str, cfg: AppConfig) -> dict[str, Any]:
+    """调一次模型; 输出被 max_tokens 截断时用更大的预算重试一次。
 
     截断为什么必须重试而不能将就: tool_use 的 input JSON 断在一半时,
     operations 数组可能整个丢空 —— 用户说了四件事, 后端一件都没收到,
     却仍然按"成功"往下走。宁可多打一次请求。
     """
     try:
-        return await _parse_once(text, db, cfg, max_tokens=None)
+        return await call(None)
     except LLMTruncated as exc:
         bigger = min(TRUNCATION_RETRY_CAP,
                      max(exc.max_tokens, cfg.llm.max_tokens) * TRUNCATION_RETRY_FACTOR)
         log.warning("意图解析被截断 (max_tokens=%s), 用 %s 重试一次: %s",
                     exc.max_tokens, bigger, text[:60])
         app_log.warning("AI 输出被 max_tokens=%s 截断, 已用 %s 重试 —— "
-                        "建议到设置页把 max_tokens 调到 4096 以上",
+                        "建议在 设置 → AI 模型 → 高级 里把“回答长度上限”调到 4096 以上",
                         exc.max_tokens, bigger)
-        return await _parse_once(text, db, cfg, max_tokens=bigger)
+        return await call(bigger)
+
+
+def _came_up_empty(db: Session, text: str, parsed: dict[str, Any]) -> bool:
+    """通用解析没落到任何一件东西上, 值得换"说处境 → 推荐"的问法再试一次。
+
+    典型是"药在哪""帮我拿点止血的东西": 听着像找某样东西, 说的其实是一类。
+    """
+    ops = [op for op in parsed.get("operations") or [] if isinstance(op, dict)] or [parsed]
+    intents = {str(op.get("intent")) for op in ops}
+    if not intents & MUTATION_INTENTS and parsed["intent"] in ("assist", "unknown"):
+        return True
+    if not intents <= {"find", "take_out"}:
+        return False
+    if "take_out" in intents and "了" in text:
+        return False      # "我拿了吹风机" 是在记账, 不是求推荐
+    for op in ops:
+        if _same_name_items(db, str(op.get("item_name") or "")):
+            return False
+        # 名字跟原话一个字都不沾的不作数: 小模型会给"药在哪"配一个保鲜膜的 id。
+        for it in _items_by_id(db, [op.get("item_id"), *(op.get("candidates") or [])]):
+            if set(f"{it.name}{it.aliases or ''}") & set(text):
+                return False
+    return True
+
+
+def answer_locally(text: str, db: Session, cfg: AppConfig, *, loose: bool = False) -> dict[str, Any] | None:
+    """不问模型就能答的: 说得明白的、问某处有什么的、常见的处境。答不了就是 None。
+
+    loose = 模型连不上, 能答多少算多少。
+    """
+    text = quick.after_wake_word(text, cfg.voice.wake_words)
+    items, locations = _all_items(db), _all_locations(db)
+    lex = Lexicon(items, locations)
+    parsed = quick.parse(text, lex, loose=loose)
+    if not parsed:
+        way, places = needs.route(text, items, locations)
+        parsed = (needs.list_contents(places, items, locations) if way == "contents"
+                  else situations.advise(text, lex, command=way == "command", loose=loose))
+    return parsed and {**parsed, "source": "local"}
+
+
+async def parse_intent(text: str, db: Session, cfg: AppConfig, *, force_ai: bool = False) -> dict[str, Any]:
+    """解析一次意图。
+
+    说得明白的不问模型 (见 answer_locally), 其余才问; 模型连不上时再放宽一点, 照字面能答的先答。
+    parsed["source"] 是谁答的: local / ai。force_ai = 人看过本地的答案, 要模型重想。
+    """
+    parsed = None if force_ai else answer_locally(text, db, cfg)
+    if parsed:
+        return {"parsed": parsed, "summary": None}
+    try:
+        out = await _ask_model(text, db, cfg)
+    except LLMError as exc:
+        parsed = None if force_ai else answer_locally(text, db, cfg, loose=True)
+        if not parsed:
+            raise
+        log.warning("模型没答上来 (%s), 按字面答: %s", exc, text[:60])
+        return {"parsed": {**parsed, "notice": f"模型{exc.brief}, 先按字面找的"}, "summary": None}
+    out["parsed"]["source"] = "ai"
+    return out
+
+
+async def _ask_model(text: str, db: Session, cfg: AppConfig) -> dict[str, Any]:
+    """"我摔倒了"这类只说处境的走推荐, 其余走通用解析 (分流见 needs.route)。
+
+    推荐那边说"这不是在求推荐", 或者通用解析一件东西都没对上, 就换另一条路再问一次,
+    最多两次模型调用。
+    """
+    items = _all_items(db)
+    way, _ = needs.route(text, items, _all_locations(db))
+
+    def advise() -> Awaitable[dict[str, Any]]:
+        return _ask(lambda n: needs.recommend(text, items, cfg, max_tokens=n), text, cfg)
+
+    advice = await advise() if way == "need" else None
+    if advice and advice["kind"] == "need":
+        return {"parsed": advice, "summary": None}
+
+    result = await _ask(lambda n: _parse_once(text, db, cfg, max_tokens=n), text, cfg)
+    intent = result["parsed"]["intent"]
+    if advice and intent == "list" and advice["recommendations"]:
+        return {"parsed": advice, "summary": None}      # "有哪些工具": 要的是那几件, 不是一句话
+    if _came_up_empty(db, text, result["parsed"]):
+        try:
+            advice = advice or await advise()
+        except LLMError as exc:
+            log.warning("补问推荐失败, 沿用通用解析的结果: %s", exc)
+            return result
+        if advice["recommendations"] or (
+                intent in ("assist", "unknown") and advice["kind"] != "command"):
+            return {"parsed": advice, "summary": None}
+    return result
 
 
 async def _parse_once(
@@ -587,8 +700,8 @@ async def _parse_once(
     if cfg.llm.supports_tools:
         result = await client.chat(messages, tools=TOOLS,
                                    force_tool="submit_intent", max_tokens=max_tokens)
-        if result["tool_calls"]:
-            calls = [tc["arguments"] for tc in result["tool_calls"] if tc.get("arguments")]
+        calls = [tc["arguments"] for tc in result["tool_calls"] if tc.get("arguments")]
+        if calls:
             parsed = calls[0]
             # Some models emit one submit_intent call per operation instead of
             # filling the operations array — merge every extra call in, so a
@@ -607,8 +720,8 @@ async def _parse_once(
                     ops.extend(extra_ops)
                 if ops:
                     parsed["operations"] = ops
-        elif result["content"]:
-            # Fallback if model ignored the tool.
+        elif result["content"] or result["tool_calls"]:
+            # Fallback if model ignored the tool, or called it with nothing in it.
             parsed = await client.chat_json(messages, schema_hint=INTENT_SCHEMA_HINT,
                                             max_tokens=max_tokens)
         else:
@@ -632,21 +745,9 @@ async def _parse_once(
     return {"parsed": parsed, "summary": summary}
 
 
-def _alias_set(aliases_str: str) -> set[str]:
-    return {a.strip().lower()
-            for a in re.split(r"[,/，、;；]", aliases_str or "")
-            if a.strip()}
-
-
 def _find_exact_item(db: Session, name: str) -> models.Item | None:
-    """Exact name/alias match (case-insensitive). Fuzzy matches intentionally ignored."""
-    name_lower = name.lower()
-    for candidate in _all_items(db):
-        if (candidate.name or "").lower() == name_lower:
-            return candidate
-        if name_lower in _alias_set(candidate.aliases or ""):
-            return candidate
-    return None
+    """Exact name/alias match. Fuzzy matches intentionally ignored."""
+    return next(iter(_same_name_items(db, name)), None)
 
 
 def _cand_dicts(items: list[models.Item]) -> list[dict[str, Any]]:
@@ -656,7 +757,7 @@ def _cand_dicts(items: list[models.Item]) -> list[dict[str, Any]]:
             "item_id": it.id,
             "item_name": it.name,
             "location_path": location_path(it.location) if it.location else None,
-            "score": 1.0 - (i * 0.05),
+            "score": max(0.0, 1.0 - i * 0.05),
         }
         for i, it in enumerate(items)
     ]
@@ -688,60 +789,6 @@ def _find_item_for_op(
     return None, [], "none"
 
 
-def _apply_stock_op(
-    db: Session, intent: str, item: models.Item, qty: int,
-    loc_id: int | None, note: str = "语音操作",
-) -> models.Transaction:
-    """take_out / consume / put_in on an existing item. Flushes (no commit)."""
-    apply_quantity_delta(item, intent, qty, loc_id)
-    tx = models.Transaction(
-        item_id=item.id,
-        action=intent,
-        quantity=qty,
-        location_id=loc_id or item.location_id,
-        note=note,
-    )
-    db.add(tx)
-    db.flush()
-    return tx
-
-
-def _create_or_merge_item(
-    db: Session, name: str, qty: int, loc_id: int | None, note: str = "语音创建",
-) -> tuple[models.Item, models.Transaction, bool]:
-    """Create an item, or merge quantity into an exact name/alias match.
-    Returns (item, tx, merged). Flushes (no commit)."""
-    existing = _find_exact_item(db, name)
-    if existing:
-        existing.quantity = (existing.quantity or 0) + qty
-        existing.updated_at = datetime.now()
-        if loc_id:
-            existing.location_id = loc_id
-        tx = models.Transaction(
-            item_id=existing.id,
-            action="put_in",
-            quantity=qty,
-            location_id=existing.location_id,
-            note=note + "(已合并)",
-        )
-        db.add(tx)
-        db.flush()
-        return existing, tx, True
-    item = models.Item(name=name, location_id=loc_id, quantity=qty)
-    db.add(item)
-    db.flush()
-    tx = models.Transaction(
-        item_id=item.id,
-        action="put_in",
-        quantity=item.quantity,
-        location_id=item.location_id,
-        note=note,
-    )
-    db.add(tx)
-    db.flush()
-    return item, tx, False
-
-
 _OP_VERB = {"find": "查找", "take_out": "取出", "put_in": "存入", "consume": "用完",
             "create_item": "新增", "delete_item": "删除"}
 
@@ -753,6 +800,8 @@ _OP_VERB = {"find": "查找", "take_out": "取出", "put_in": "存入", "consume
 # "把新买的洗发水放进浴室柜子" 会命中"洗手液"并直接给它加库存, 用户只看到一句
 # 汇总话术, 完全不知道加错了人头。plan 把"AI 认为是谁"变成"AI 建议是谁 + 全部候选",
 # 由用户在界面上逐条确认。模糊命中一律**不预选已有物品**, 默认按新物品处理。
+#
+# 关了逐条确认、或者在群里说, 走的也是这份方案: 用不着人拿主意的按预选项直接做 (_execute_plan)。
 # ---------------------------------------------------------------------------
 
 # 允许"建一条新物品"的意图。取出/用完一个不存在的东西没有意义。
@@ -779,18 +828,11 @@ def parse_option_key(key: str) -> tuple[str, int | None]:
 
 
 def _same_name_items(db: Session, name: str) -> list[models.Item]:
-    """名称或别名与 name 完全一致的全部物品 (同名可能分布在多个位置)。"""
-    name_lower = (name or "").strip().lower()
-    if not name_lower:
-        return []
-    out: list[models.Item] = []
-    for it in _all_items(db):
-        if (it.name or "").lower() == name_lower or name_lower in _alias_set(it.aliases or ""):
-            out.append(it)
-    return out
+    return inventory.same_name_items(_all_items(db), name)
 
 
-def _option_dict(it: models.Item, kind: str, score: float | None) -> dict[str, Any]:
+def _option_dict(it: models.Item, kind: str, score: float | None, adds: int | None = None,
+                 still_out: int = 0) -> dict[str, Any]:
     loc = location_path(it.location) if it.location else "未指定位置"
     return {
         "key": _opt_key(it.id),
@@ -799,12 +841,26 @@ def _option_dict(it: models.Item, kind: str, score: float | None) -> dict[str, A
         "label": it.name,
         "sublabel": f"{loc} ×{it.quantity}",
         "score": score,
+        "quantity": adds,
+        "stock": it.quantity,
+        "still_out": still_out,     # 拿走过、还没放回的件数。放下的先算这几件, 界面上要说明为什么件数会加
     }
 
 
+def _where(items: list[models.Item]) -> str:
+    """同名的几件分别在哪。"""
+    return f"{items[0].name}在 {len(items)} 个地方都有: " + " ; ".join(
+        f"{location_path(it.location) or '未登记位置'} (×{it.quantity})" for it in items)
+
+
 def _do_find(db: Session, op: dict[str, Any]) -> dict[str, Any]:
-    """只读查询一条 op。plan 与批量执行共用 —— find 不改数据, 没必要让用户确认。"""
+    """只读查询一条 op。find 不改数据, 没必要让用户确认。"""
     item, cands, how = _find_item_for_op(db, op)
+    same: list[models.Item] = []
+    if how == "exact" and not op.get("item_id"):
+        same = [it for it in _same_name_items(db, op["item_name"]) if (it.quantity or 0) > 0]
+    if same:
+        item, cands = same[0], same
     r: dict[str, Any] = {
         "intent": "find", "item_id": None, "item_name": op.get("item_name"),
         "quantity": op["quantity"], "executed": False, "transaction_id": None,
@@ -819,11 +875,58 @@ def _do_find(db: Session, op: dict[str, Any]) -> dict[str, Any]:
     r.update(item_id=item.id, item_name=item.name, executed=True,
              location_path=location_path(item.location) if item.location else None,
              remaining=item.quantity)
-    r["speech"] = f"{item.name}在{loc}(×{item.quantity})"
+    r["speech"] = (_where(same) if len(same) > 1 else f"{item.name}在{loc}(×{item.quantity})" if item.quantity
+                   else f"{item.name}用完了, 原来放在{loc}")
     return r
 
 
-def _plan_one(db: Session, op: dict[str, Any]) -> dict[str, Any]:
+def _said_where(items: list[models.Item], text: str) -> list[models.Item]:
+    """同名的几件里, 原话提到了所在位置的那些。大家都有的那段 (都在"我家") 分不出谁是谁, 不算。"""
+    said = name_key(text)
+    places = {it.id: {name_key(p) for p in location_path(it.location).split(" / ")} for it in items}
+    shared = set.intersection(*places.values())
+    return [it for it in items if any(len(p) > 1 and mentions(said, p) for p in places[it.id] - shared)]
+
+
+def _how_many(op: dict[str, Any], items: list[models.Item], inside: set[int] | None, out: dict[int, int]) -> dict[int, int]:
+    """记到这几件里的哪一件, 就给它加几件。0 = 件数不变, 只是换个地方。
+
+    "把充电宝放到书桌"没说几件, 曾经一律加一件: 家里就一个充电宝, 挪了次地方变成两个。
+    inside 是说的那个位置和它里面的所有位置, 没说放哪就是 None。out 是各拿走了几件还没还。
+    """
+    said, counted, how = op["quantity"], op.get("counted"), op.get("how")
+    if op["intent"] != "put_in" or how in ("new", "taken"):
+        return {it.id: said for it in items}
+
+    def adds(it: models.Item) -> int:
+        if it.id in out:                # 拿走过没还的, 放下的就是那几件
+            return said if counted else out[it.id]
+        if not it.quantity:
+            return said
+        if how == "move" or (how == "back" and said <= it.quantity):       # 没说过拿走, 数就没减过
+            return 0
+        if counted and said != it.quantity:
+            return said
+        there = inside is None or it.location_id in inside
+        return said if there and quick.runs_out(it) else 0      # "把牛奶放进冰箱", 冰箱里本来就有: 是新买的
+    return {it.id: adds(it) for it in items}
+
+
+def _already_there(op: dict[str, Any], item: models.Item) -> dict[str, Any]:
+    """说要放, 但它本来就记在那儿、也没记过拿走: 没有要改的, 告诉一声就行。"""
+    place = location_path(item.location) if item.location else ""
+    return {
+        "intent": op["intent"], "item_id": item.id, "item_name": item.name, "quantity": op["quantity"],
+        "executed": False, "transaction_id": None, "keep_quantity": True,
+        "speech": f"{item.name}本来就在{place}, 还是 {item.quantity} 件" if place
+        else f"{item.name}还是 {item.quantity} 件, 没登记过放在哪",
+        "candidates": _cand_dicts([item]), "matched_by": "exact", "pending": False,
+        "location_id": item.location_id, "location_path": place or None, "remaining": item.quantity,
+        "location_options": [],
+    }
+
+
+def _plan_one(db: Session, op: dict[str, Any], text: str = "") -> dict[str, Any]:
     """给一条 op 算出候选选项和预选项。不碰数据库写入。"""
     intent = op["intent"]
     name = (op.get("item_name") or "").strip()
@@ -842,22 +945,39 @@ def _plan_one(db: Session, op: dict[str, Any]) -> dict[str, Any]:
         borrowed_name = True
 
     exact_items = _same_name_items(db, name) if name else []
+    if intent in ("take_out", "consume"):       # 有货的才拿得出来
+        exact_items = [it for it in exact_items if (it.quantity or 0) > 0] or exact_items
+    told = _said_where(exact_items, text) if len(exact_items) > 1 else []
+    # 最可能的排最前, 预选的就是它: 先看原话说的位置, 再看模型点的那条。
+    exact_items.sort(key=lambda it: (it not in told, it is not llm_item))
     exact_ids = {it.id for it in exact_items}
     fuzzy_items = [it for it in search_items(db, name, limit=5) if it.id not in exact_ids] if name else []
     if llm_item is not None and llm_item.id not in exact_ids and llm_item not in fuzzy_items:
         fuzzy_items.insert(0, llm_item)
 
+    loc_id, loc_ambig = _resolve_location(db, op)
+    loc = db.get(models.Location, loc_id) if loc_id else None
+    if not allow_new:       # 只有往里放才非要弄清是哪个位置
+        loc_ambig = []
+    unplaced = bool(loc_ambig or (allow_new and op.get("location_name") and not loc))      # 说了放哪, 但还没弄清是哪儿
+    inside = inventory.locations_inside(_all_locations(db), [loc_id]) if loc else set() if unplaced else None
+    found = exact_items + fuzzy_items
+    out: dict[int, int] = {}
+    if intent == "put_in" and op.get("how") not in ("new", "taken"):
+        out = {i: slot["qty"] for i, slot in inventory.still_out(db, [it.id for it in found]).items()}
+    adds = _how_many(op, found, inside, out) if allow_new else {}
+
     options: list[dict[str, Any]] = []
     new_opt = {
         "key": OPT_NEW, "kind": "new", "item_id": None,
-        "label": f"新建「{name or '未命名'}」", "sublabel": "", "score": None,
+        "label": f"新建「{name or '未命名'}」", "sublabel": "", "score": None, "quantity": op["quantity"],
     }
     if allow_new and force_new:
         options.append(new_opt)
     for it in exact_items:
-        options.append(_option_dict(it, "exact", 1.0))
+        options.append(_option_dict(it, "exact", 1.0, adds.get(it.id), out.get(it.id, 0)))
     for i, it in enumerate(fuzzy_items):
-        options.append(_option_dict(it, "fuzzy", round(max(0.05, 0.6 - i * 0.1), 2)))
+        options.append(_option_dict(it, "fuzzy", round(max(0.05, 0.6 - i * 0.1), 2), adds.get(it.id), out.get(it.id, 0)))
     if allow_new and not force_new:
         options.append(new_opt)
 
@@ -865,7 +985,7 @@ def _plan_one(db: Session, op: dict[str, Any]) -> dict[str, Any]:
     if not name:
         # 既没名字也没 id, 什么都干不了。
         selected, matched_by = OPT_SKIP, "none"
-        reason = "没识别出物品名"
+        reason = "没听出是哪件东西"
     elif borrowed_name and llm_item is not None:
         # 名字是从 item_id 反查来的 —— 用户根本没说物品名(比如"把它放回书桌1"),
         # 那就没有"新建"的余地, 直接用模型点的那条。
@@ -881,6 +1001,9 @@ def _plan_one(db: Session, op: dict[str, Any]) -> dict[str, Any]:
     elif len(exact_items) == 1:
         selected, matched_by = _opt_key(exact_items[0].id), "exact"
         reason = "名称一致"
+    elif len(told) == 1:
+        selected, matched_by = _opt_key(told[0].id), "exact"
+        reason = "名称和位置都对得上"
     elif len(exact_items) > 1:
         selected, matched_by = _opt_key(exact_items[0].id), "ambiguous"
         reason = f"{len(exact_items)} 处同名, 请选"
@@ -895,19 +1018,37 @@ def _plan_one(db: Session, op: dict[str, Any]) -> dict[str, Any]:
         selected, matched_by = OPT_SKIP, "none"
         reason = f"库里没有「{name or '该物品'}」"
 
-    loc_id, loc_ambig = _resolve_location(db, op)
-    loc = db.get(models.Location, loc_id) if loc_id else None
+    item_id = parse_option_key(selected)[1]
+    chosen = db.get(models.Item, item_id) if item_id else None
+    keep = adds.get(item_id) == 0
+    # 说"放回书房", 它就记在书房的书桌上: 没换地方, 别把位置改粗了。
+    # 说"放到柜子", 它在柜子里的盒子里: 那是拿出来放, 除非说的是放回去、或者又买了些。
+    if loc and loc.kind not in ("home", "room") and op.get("how") not in ("back", "new"):
+        inside = {loc_id}
+    if keep and (inside is None or chosen.location_id in inside):
+        # 同名的还有别处的, 说的多半是别处那件要挪过来; 只此一件, 那就没有要改的。
+        others = [it for it in exact_items if inside and it.location_id not in inside and adds[it.id] == 0]
+        if not others:
+            return _already_there(op, chosen)
+        item_id = others[0].id
+        selected, matched_by = _opt_key(item_id), "ambiguous"
+        reason = f"{len(exact_items)} 处同名, 请选"
+    elif intent == "put_in" and chosen and loc and chosen.location_id in inside:
+        loc, loc_id = chosen.location, chosen.location_id
     if loc_ambig:
         reason += f"; 位置「{op.get('location_name')}」有 {len(loc_ambig)} 个候选, 请选一个"
+    elif allow_new and op.get("location_name") and not loc:
+        reason += f"; 没有登记过「{op['location_name']}」, 请选放哪"
     return {
         "intent": intent,
-        "item_id": None if selected in (OPT_NEW, OPT_SKIP) else parse_option_key(selected)[1],
+        "item_id": item_id,
         "item_name": name,
-        "quantity": op["quantity"],
+        "quantity": adds.get(item_id) or op["quantity"],
+        "keep_quantity": keep,
         "executed": False,
         "transaction_id": None,
         "speech": "",
-        "candidates": _cand_dicts(exact_items + fuzzy_items),
+        "candidates": _cand_dicts(found),
         "matched_by": matched_by,
         "pending": True,
         "location_id": loc_id,
@@ -928,12 +1069,41 @@ def _plan_one(db: Session, op: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _describe(op: dict[str, Any]) -> str:
+    """方案里的一条会做什么, 名字用库里登记的那个: "取出5号电池×2"。"""
+    chosen = next((o for o in op["options"] if o["key"] == op["selected"] and o["item_id"]), None)
+    verb = "放回" if chosen and chosen["still_out"] else _OP_VERB[op["intent"]]
+    what = verb + (chosen["label"] if chosen else op["item_name"] or "这个物品")
+    if op["intent"] == "delete_item":
+        return what
+    if op.get("keep_quantity"):
+        return f"把{chosen['label']}挪到{op['location_path'] or '别处'}"
+    place = f"到{op['location_path']}" if op["intent"] in ALLOW_NEW_INTENTS and op["location_path"] else ""
+    return f"{what}×{op['quantity']}{place}"
+
+
+def _question(op: dict[str, Any]) -> str:
+    """只有一条要确认时怎么问。这句会念出来。"""
+    if op["selected"] == OPT_SKIP:
+        return op["reason"]
+    if op["location_options"]:
+        return f"位置「{op['location_name']}」不明确, 有 {len(op['location_options'])} 个候选, 请选一个"
+    if op["selected"] == OPT_NEW and op["intent"] == "put_in":
+        return f"库里没有{op['item_name']}, 要新建吗? 请确认"
+    if op["intent"] in ALLOW_NEW_INTENTS and op["location_name"] and not op["location_path"]:
+        return f"没有登记过「{op['location_name']}」, {op['item_name']}放哪? 请选一个位置"
+    return f"要{_describe(op)} 吗? 请确认"
+
+
 def plan_operations(
     db: Session, text: str, ops: list[dict[str, Any]], base: dict[str, Any]
 ) -> dict[str, Any]:
     """把一串 op 变成"待确认方案"。只读, 不落库。"""
     # find 是只读的, 当场查掉当作信息行展示; 只有会改数据的才进"待确认"。
-    planned = [_do_find(db, op) if op["intent"] == "find" else _plan_one(db, op)
+    # "从柜子里拿出充电宝, 放到书桌": 前一条刚减掉, 后一条要加回来, 不是挪地方。
+    gone = {name_key(o.get("item_name")) for o in ops if o["intent"] in ("take_out", "consume")}
+    planned = [_do_find(db, op) if op["intent"] == "find" else
+               _plan_one(db, {**op, "how": "taken"} if name_key(op.get("item_name")) in gone else op, text)
                for op in ops]
     base["stage"] = "plan"
     base["plan_id"] = str(uuid.uuid4())
@@ -957,9 +1127,7 @@ def plan_operations(
     if len(todo) > 1:
         base["speech"] = f"识别到 {len(todo)} 个操作, 请在屏幕上确认后执行"
     elif len(todo) == 1:
-        one = todo[0]
-        base["speech"] = (f"要{_OP_VERB.get(one['intent'], '执行')}"
-                          f"{one['item_name'] or '这个物品'}×{one['quantity']} 吗? 请确认")
+        base["speech"] = _question(todo[0])
     else:
         base["speech"] = "; ".join(found) or "没有需要执行的操作"
     if found and todo:
@@ -967,24 +1135,31 @@ def plan_operations(
     return base
 
 
-def _create_item_forced(
-    db: Session, name: str, qty: int, loc_id: int | None, note: str = "语音新增",
+def _create_item(
+    db: Session, name: str, qty: int, loc_id: int | None,
 ) -> tuple[models.Item, models.Transaction]:
     """建一条全新物品, **不做同名合并**。
 
     用户说"新增 X 到 Y"就是要一条新档案 —— 哪怕库里已经有同名的。
     合并需求由方案界面上的候选项承担 (选已有物品即为合并)。
     """
-    item = models.Item(name=name, location_id=loc_id, quantity=qty)
+    item = models.Item(name=name, quantity=0)
     db.add(item)
     db.flush()
-    tx = models.Transaction(
-        item_id=item.id, action="put_in", quantity=qty,
-        location_id=item.location_id, note=note,
-    )
-    db.add(tx)
-    db.flush()
-    return item, tx
+    return item, record_stock_change(db, item, "put_in", qty, loc_id, note="语音新增")
+
+
+def decisions_from_plan(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    """方案里每条都按预选的那一项做。查找是只读的, 本来就在那儿的没得改, 都不用做。"""
+    return [{
+        "intent": op["intent"],
+        "option_key": op.get("selected") or OPT_SKIP,
+        "new_item_name": op.get("new_name_default") or op.get("item_name"),
+        "location_id": op.get("location_id"),
+        "location_name": op.get("location_name"),
+        "quantity": op.get("quantity") or 1,
+        "keep_quantity": bool(op.get("keep_quantity")),
+    } for op in plan.get("operations") or [] if op.get("pending", op.get("intent") != "find")]
 
 
 def apply_operations(
@@ -992,8 +1167,9 @@ def apply_operations(
 ) -> dict[str, Any]:
     """执行用户确认过的方案。**单事务** —— 要么全成要么全不动。
 
-    decisions 每条: {intent, option_key, new_item_name, location_id, location_name, quantity}
+    decisions 每条: {intent, option_key, new_item_name, location_id, location_name, quantity, keep_quantity}
     option_key: "new" / "skip" / "i:<item_id>"
+    keep_quantity: 放到已有的那件上时件数不变, 只换位置 (这时不看 quantity)。
     """
     results: list[dict[str, Any]] = []
     fragments: list[str] = []
@@ -1005,6 +1181,8 @@ def apply_operations(
         qty = max(1, _coerce_int(d.get("quantity")) or 1)
         kind, item_id = parse_option_key(d.get("option_key") or "")
         loc_id, loc_ambig = _resolve_location(db, d)
+        if intent not in ALLOW_NEW_INTENTS:
+            loc_ambig = []
         r: dict[str, Any] = {
             "intent": intent, "item_id": item_id,
             "item_name": (d.get("new_item_name") or "").strip() or None,
@@ -1031,6 +1209,8 @@ def apply_operations(
             fragments.append(r["speech"])
             continue
 
+        unknown = "" if loc_id else (d.get("location_name") or "").strip()      # 说了放哪, 但没登记过
+
         if kind == OPT_NEW:
             name = (d.get("new_item_name") or "").strip()
             if not name:
@@ -1038,12 +1218,13 @@ def apply_operations(
                 results.append(r)
                 fragments.append(r["speech"])
                 continue
-            item, tx = _create_item_forced(db, name, qty, loc_id)
+            item, tx = _create_item(db, name, qty, loc_id)
             mutated = True
-            loc_text = location_path(item.location) if item.location else "未指定位置"
             r.update(item_id=item.id, item_name=item.name, executed=True,
                      transaction_id=tx.id, matched_by="created")
-            r["speech"] = f"已新增{item.name}×{qty} 到{loc_text}"
+            r["speech"] = f"已新增{item.name}×{qty}" + (
+                f" 到{location_path(item.location)}" if item.location
+                else f", 没有登记过「{unknown}」, 先不记位置" if unknown else " 到未指定位置")
         else:
             item = db.get(models.Item, item_id) if item_id else None
             if item is None:
@@ -1067,16 +1248,31 @@ def apply_operations(
                 continue
             # create_item 但用户挑了已有物品 => 意思是合并进去, 等价于 put_in。
             action = "put_in" if intent == "create_item" else intent
-            tx = _apply_stock_op(db, action, item, qty, loc_id, note="语音操作(已确认)")
+            if action == "put_in" and d.get("keep_quantity") and item.quantity:     # 用完了的又放下一件, 那是有了一件
+                action, qty = "move", item.quantity
+                r.update(keep_quantity=True, quantity=qty)
+                if not loc_id or loc_id == item.location_id:
+                    place = location_path(item.location) if item.location else ""
+                    r.update(location_path=place or None, remaining=item.quantity)
+                    r["speech"] = (f"没有登记过「{unknown}」, {item.name}的位置没改" if unknown
+                                   else f"{item.name}本来就在{place}, 没有要改的" if place else f"{item.name}没有要改的")
+                    results.append(r)
+                    fragments.append(r["speech"])
+                    continue
+            tx = record_stock_change(db, item, action, qty, loc_id, note="语音操作")
             mutated = True
             r.update(executed=True, transaction_id=tx.id)
-            if action == "put_in":
+            if action == "move":
+                r["speech"] = f"已把{item.name}挪到{location_path(item.location)}(共{item.quantity})"
+            elif action == "put_in":
                 loc_text = location_path(item.location) if item.location else "原位置"
                 r["speech"] = f"已存入{item.name}×{qty}到{loc_text}(共{item.quantity})"
+                if unknown:
+                    r["speech"] = f"已存入{item.name}×{qty}(共{item.quantity}), 没有登记过「{unknown}」, 位置没改"
             else:
                 r["speech"] = f"已{_OP_VERB[action]}{item.name}×{qty}(剩{item.quantity})"
-            r["location_path"] = location_path(item.location) if item.location else None
-            r["remaining"] = item.quantity
+        r["location_path"] = location_path(item.location) if item.location else None
+        r["remaining"] = item.quantity
         results.append(r)
         fragments.append(r["speech"])
 
@@ -1096,184 +1292,32 @@ def apply_operations(
     return base
 
 
-
-def _execute_batch(
-    db: Session, ops: list[dict[str, Any]],
-    cfg: AppConfig, base: dict[str, Any],
-) -> dict[str, Any]:
-    """Execute a multi-operation utterance ("把手表、铅笔、橡皮放进书桌1") atomically-ish:
-    each op resolves + executes independently; one commit at the end.
-    Supports every intent type: find is read-only, the rest mutate."""
-    threshold = cfg.voice.confidence_threshold
-    has_mutation = any(o["intent"] in MUTATION_INTENTS for o in ops)
-    if has_mutation and base["confidence"] < threshold:
-        base["needs_confirmation"] = True
-        base["pending_action"] = {"intent": "batch", "operations": ops}
-        if not base["speech"]:
-            descs = []
-            for o in ops:
-                name = o.get("item_name")
-                if not name and o.get("item_id"):
-                    it = db.get(models.Item, o["item_id"])
-                    name = it.name if it else None
-                descs.append(f"{_OP_VERB[o['intent']]}{name or '物品'}×{o['quantity']}")
-            base["speech"] = f"我不太确定, 要执行这{len(ops)}个操作吗: " + ", ".join(descs)
-        return base
-
-    op_results: list[dict[str, Any]] = []
-    fragments: list[str] = []
-    cand: list[dict[str, Any]] = []
-    mutated = False
-    for op in ops:
-        intent = op["intent"]
-        qty = op["quantity"]
-        r: dict[str, Any] = {
-            "intent": intent,
-            "item_id": op.get("item_id"),
-            "item_name": op.get("item_name"),
-            "quantity": qty,
-            "executed": False,
-            "transaction_id": None,
-            "speech": "",
-            "candidates": [],
-            "matched_by": "",
-            "pending": False,
-            "location_path": None,
-            "remaining": None,
-            "location_options": [],
-        }
-        item: models.Item | None = None
-        if intent == "find":
-            r = _do_find(db, op)
-            item = db.get(models.Item, r["item_id"]) if r["item_id"] else None
-        elif intent == "delete_item":
-            # 唯一不立即执行的动作。Item.transactions 是 cascade delete-orphan,
-            # 真删会连带抹掉全部历史流水且无法还原, 所以只解析目标, 等前端确认。
-            item, cands, how = _find_item_for_op(db, op)
-            r["candidates"] = _cand_dicts(cands)
-            r["matched_by"] = how
-            if not item:
-                r["speech"] = f"没找到{op.get('item_name') or '该物品'}"
-            else:
-                loc = location_path(item.location) if item.location else "未登记位置"
-                r.update(item_id=item.id, item_name=item.name, pending=True)
-                r["speech"] = f"要永久删除{item.name}({loc})吗?确认后不可恢复"
-        elif intent == "create_item":
-            name = (op.get("item_name") or "").strip()
-            if not name:
-                r["speech"] = "有一项缺少物品名称"
-            else:
-                loc_id, loc_ambig = _resolve_location(db, op)
-                if loc_ambig:
-                    # 位置没能唯一确定 —— 这条不落库, 等用户挑清楚了再说。
-                    r["pending"] = True
-                    r["matched_by"] = "none"
-                    r["speech"] = f"位置「{op.get('location_name')}」不明确, 没执行"
-                else:
-                    if op.get("force_new"):
-                        item, tx = _create_item_forced(
-                            db, name, qty, loc_id, note="语音新增(批量)")
-                        merged = False
-                    else:
-                        item, tx, merged = _create_or_merge_item(
-                            db, name, qty, loc_id, note="语音创建(批量)")
-                    mutated = True
-                    r.update(item_id=item.id, item_name=item.name,
-                             executed=True, transaction_id=tx.id)
-                    r["candidates"] = _cand_dicts([item])
-                    r["matched_by"] = "exact" if merged else "created"
-                    if merged:
-                        r["speech"] = f"已存入{item.name}×{qty}(共{item.quantity})"
-                    else:
-                        r["speech"] = f"已新增{item.name}×{qty}"
-        else:
-            item, cands, how = _find_item_for_op(db, op)
-            r["candidates"] = _cand_dicts(cands)
-            r["matched_by"] = how
-            loc_id, loc_ambig = _resolve_location(db, op)
-            if loc_ambig:
-                # 位置没能唯一确定 —— 这条不落库, 等用户挑清楚了再说。
-                item = None
-                r["pending"] = True
-                r["matched_by"] = "none"
-                r["speech"] = f"位置「{op.get('location_name')}」不明确, 没执行"
-                r["location_options"] = [
-                    {"location_id": l.id, "name": l.name, "path": location_path(l)}
-                    for l in loc_ambig
-                ]
-            elif not item:
-                name = (op.get("item_name") or "").strip()
-                if intent == "put_in" and name:
-                    if op.get("force_new"):
-                        # "新增/新建" 这类措辞明说了是新东西 —— 照建不误。
-                        item, tx, _merged = _create_or_merge_item(
-                            db, name, qty, loc_id, note="语音存入(新建)")
-                        mutated = True
-                        r.update(item_id=item.id, item_name=item.name,
-                                 executed=True, transaction_id=tx.id)
-                        r["candidates"] = _cand_dicts([item])
-                        r["matched_by"] = "created"
-                        loc_text = location_path(item.location) if item.location else "未指定位置"
-                        r["speech"] = f"库里没有{item.name}, 已新建×{qty}放到{loc_text}"
-                    else:
-                        # 不许静默建档 —— 与 plan 路径一致: 没明说是新东西就先问。
-                        # needs_confirmation 才是 botflow 认的信号, 问了就必须能被回答
-                        # (见单条路径同名分支的注释, A7)。
-                        r["pending"] = True
-                        r["matched_by"] = "none"
-                        r["speech"] = f"库里没有{name}, 要新建吗"
-                        base["needs_confirmation"] = True
-                        op_results.append(r)
-                        fragments.append(r["speech"])
-                        continue
-                else:
-                    r["speech"] = f"没找到{name or '该物品'}"
-            else:
-                tx = _apply_stock_op(
-                    db, intent, item, qty, loc_id, note="语音操作(批量)")
-                mutated = True
-                r.update(item_id=item.id, item_name=item.name,
-                         executed=True, transaction_id=tx.id)
-                if intent == "put_in":
-                    loc_text = location_path(item.location) if item.location else "原位置"
-                    r["speech"] = f"已存入{item.name}×{qty}到{loc_text}(共{item.quantity})"
-                else:
-                    r["speech"] = f"已{_OP_VERB[intent]}{item.name}×{qty}(剩{item.quantity})"
-        if item is not None:
-            r["location_path"] = location_path(item.location) if item.location else None
-            r["remaining"] = item.quantity
-        if r["executed"] and item is not None:
-            cand.append({
-                "item_id": item.id,
-                "item_name": item.name,
-                "location_path": location_path(item.location) if item.location else None,
-                "score": 1.0 - (len(cand) * 0.05),
-            })
-        op_results.append(r)
-        fragments.append(r["speech"])
-    if mutated:
-        db.commit()
-
-    failed = [r for r in op_results if not r["executed"]]
-    tx_ids = [r["transaction_id"] for r in op_results if r["transaction_id"]]
-    base["operations"] = op_results
-    base["executed"] = bool(tx_ids)
-    base["transaction_id"] = tx_ids[0] if tx_ids else None
-    intents = {o["intent"] for o in ops}
-    base["intent"] = ops[0]["intent"] if len(intents) == 1 else "batch"
-    if cand:
-        base["candidates"] = cand
-    # If anything failed, the LLM's cheerful speech would over-claim — override
-    # with the truthful per-op aggregate. Pure-find batches always use the
-    # per-item aggregate so every location gets read out.
-    if not base["speech"] or failed or not has_mutation:
-        base["speech"] = "; ".join(fragments)
-    return base
+def _execute_plan(db: Session, text: str, plan: dict[str, Any]) -> dict[str, Any]:
+    """不用人拿主意的方案, 按预选的直接做。"""
+    planned, intent, confidence = plan["operations"], plan["intent"], plan["confidence"]
+    apply_operations(db, text, decisions_from_plan(plan), plan)
+    done = iter(plan["operations"])
+    rows = []
+    for p in planned:
+        r = p
+        if p["pending"]:
+            r = next(done)
+            # 是怎么认出来的、还有哪些名字相近, 方案里都有 —— 界面靠它们给"认错了, 改成…"。
+            r.update(item_name=r["item_name"] or p["item_name"], matched_by=p["matched_by"], candidates=p["candidates"])
+            if p["selected"] == OPT_SKIP:
+                r["speech"] = p["reason"]
+        rows.append(r)
+    plan.update(
+        stage="direct", plan_id=None, intent=intent, confidence=confidence, operations=rows,
+        candidates=_cand_dicts(_items_by_id(db, [r["item_id"] for r in rows if r["executed"] or r.get("keep_quantity")])),
+        speech="; ".join(r["speech"] for r in rows if r["speech"]),
+    )
+    return plan
 
 
 def _single_op(
     intent: str, item: models.Item | None, qty: int, *,
-    executed: bool = False, tx_id: int | None = None, pending: bool = False,
+    executed: bool = False,
     matched_by: str = "", candidates: list[dict[str, Any]] | None = None,
     speech: str = "",
 ) -> dict[str, Any]:
@@ -1287,24 +1331,55 @@ def _single_op(
         "item_name": item.name if item else None,
         "quantity": qty,
         "executed": executed,
-        "transaction_id": tx_id,
+        "transaction_id": None,
         "speech": speech,
         "candidates": candidates if candidates is not None else (_cand_dicts([item]) if item else []),
         "matched_by": matched_by,
-        "pending": pending,
+        "pending": False,
         "location_path": location_path(item.location) if (item and item.location) else None,
         "remaining": item.quantity if item else None,
         "location_options": [],
     }
 
 
-def _candidate_objects(db: Session, ids: list[int], fallback_query: str) -> list[models.Item]:
-    if ids:
-        items = db.query(models.Item).filter(models.Item.id.in_(ids)).all()
-        order = {i: idx for idx, i in enumerate(ids)}
-        items.sort(key=lambda x: order.get(x.id, 999))
-        return items
-    return search_items(db, fallback_query, limit=5)
+def _items_by_id(db: Session, ids: list[Any]) -> list[models.Item]:
+    """按给定顺序取物品; 不存在的 id (模型编的) 直接略过。"""
+    by_id = {it.id: it for it in _all_items(db)}
+    return [by_id[i] for i in dict.fromkeys(_coerce_int(x) for x in ids) if i in by_id]
+
+
+def _find_targets(db: Session, text: str, parsed: dict[str, Any],
+                  cand_ids: list[Any]) -> list[models.Item]:
+    """单条"X 在哪"要展示的物品, 最像的排第一。
+
+    整句检索只在模型什么线索都没给时才用: 拿"药在哪"整句去撞, 捞出来的是名字里
+    碰巧有同一个字的东西, 比回答"没找到"更糟。
+    """
+    name = (parsed.get("item_name") or "").strip()
+    named = _items_by_id(db, [parsed.get("item_id")])
+    # 同名的可能分散在好几个地方, 一次说全。模型认准了就不再带上它列的其他候选。
+    others = (_same_name_items(db, named[0].name) if named
+              else _same_name_items(db, name) + _items_by_id(db, cand_ids))
+    hits = dict.fromkeys(named + [it for it in others if (it.quantity or 0) > 0])
+    return list(hits) or search_items(db, name or text, limit=5)
+
+
+def _assist_result(db: Session, parsed: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
+    """推荐结果。只留库里真有、还没用完的。"""
+    recs = {_coerce_int(r.get("item_id")): r
+            for r in parsed.get("recommendations") or [] if isinstance(r, dict)}
+    picked = [it for it in _items_by_id(db, list(recs) or parsed.get("candidates") or [])
+              if (it.quantity or 0) > 0]
+    base["candidates"] = _cand_dicts(picked)
+    base["recommendations"] = [
+        {"item_id": it.id, **{k: str(recs.get(it.id, {}).get(k) or "") for k in ("need", "purpose")}}
+        for it in picked]
+    base["missing"] = [m for m in parsed.get("missing") or []
+                       if isinstance(m, dict) and isinstance(m.get("name"), str)]
+    if not base["speech"]:
+        names = "、".join(it.name for it in picked[:5])
+        base["speech"] = f"家里可能用得上的有: {names}" if names else "家里没登记能用上的东西"
+    return base
 
 
 def execute_intent(
@@ -1315,21 +1390,27 @@ def execute_intent(
 
     plan_only=True 时**任何会改数据的操作都不执行**, 只返回待确认方案
     (见 plan_operations)。只读意图 (find/list/assist) 不受影响。
-    网页端在 voice.confirm_before_apply 打开时走这条; 群机器人没有界面可点, 从不走。
+    网页端在 voice.confirm_before_apply 打开时走这条; 群机器人先走一遍拿方案判断风险 (见 botflow)。
+
+    plan_only=False 也不是闭眼就做: 有要人拿主意的 (见 risk.undecided) 照样回方案,
+    把握低于门槛的先问一句 (needs_confirmation + pending_action)。
     """
+    result = _execute(db, text, parsed, cfg, plan_only=plan_only)
+    if parsed.get("notice"):        # 说在最前面, 免得照字面找的结果被当成模型想过的
+        result["speech"] = f"{parsed['notice']}。{result['speech']}"
+    return result
+
+
+def _execute(
+    db: Session, text: str, parsed: dict[str, Any], cfg: AppConfig, *, plan_only: bool,
+) -> dict[str, Any]:
+    # 等模型回答的几秒里别人可能改过库存。手里的旧数写回去, 会把那次改动盖掉。
+    db.expire_all()
+    _clear_cache(db)
     intent = parsed.get("intent", "unknown")
     confidence = float(parsed.get("confidence", 0.0))
     speech = parsed.get("speech", "")
     threshold = cfg.voice.confidence_threshold
-
-    recs = parsed.get("recommendations") or []
-    rec_purpose_by_id: dict[int, str] = {}
-    for r in recs:
-        try:
-            rid = int(r.get("item_id"))
-            rec_purpose_by_id[rid] = str(r.get("purpose") or "")
-        except (TypeError, ValueError):
-            continue
 
     base = {
         "intent": intent,
@@ -1339,11 +1420,13 @@ def execute_intent(
         "pending_action": None,
         "candidates": [],
         "recommendations": [],
+        "missing": [],
         "executed": False,
         "transaction_id": None,
         "operations": [],
         "stage": "direct",
         "plan_id": None,
+        "source": parsed.get("source", "ai"),
         "raw": parsed,
     }
 
@@ -1366,107 +1449,54 @@ def execute_intent(
             if synth.get("_dropped_ops"):
                 dropped.extend(synth["_dropped_ops"])
 
+    has_mutation = any(o["intent"] in MUTATION_INTENTS for o in ops)
+    if intent == "assist" and not has_mutation:
+        # 必须排在批量分支前面: 模型常把推荐顺手再写成几条 find, 走进批量那边推荐就全丢了。
+        return _assist_result(db, parsed, base)
+
     if not ops and dropped:
         # 用户明确说了"别拿X"这类话, 而且没有别的要做的。不执行, 但要说清楚。
         base["speech"] = "好的, 那就不动了"
         base["intent"] = parsed.get("intent") or "unknown"
         return base
 
-    has_mutation = any(o["intent"] in MUTATION_INTENTS for o in ops)
-    if ops and has_mutation and plan_only:
-        # 待确认方案: 单条和多条走**完全同一条路**。
-        # 老代码在 len(ops)==1 时折回顶层单条路径, 而那条路径的行为和批量路径不一致
-        # (批量里 put_in 找不到物品会自动新建, 单条却会挂到模糊候选上), 是一整类 bug 的来源。
-        return plan_operations(db, text, ops, base)
-    if len(ops) >= 2:
-        return _execute_batch(db, ops, cfg, base)
-    if len(ops) == 1:
-        # Model put a single op into the array — fold it into the top-level fields
-        # and continue down the normal single-op path.
-        op = ops[0]
-        intent = base["intent"] = parsed["intent"] = op["intent"]
-        for key in ("item_id", "item_name", "location_id", "location_name"):
-            if op.get(key) is not None:
-                parsed[key] = op[key]
-        parsed["quantity"] = op["quantity"]
-        parsed["force_new"] = bool(op.get("force_new"))
-
-    # Resolve a location name ("书桌1") to an id for the single-op path.
-    loc_ambig: list[models.Location] = []
-    if not parsed.get("location_id") and parsed.get("location_name"):
-        parsed["location_id"], loc_ambig = _resolve_location(db, parsed)
-
-    # 位置有歧义就不能悄悄丢掉继续写库 —— 以前这里用 `_` 把候选丢了, location_id
-    # 变成 None, create_item/put_in/take_out/consume 照样 commit, 话术还说"已存入
-    # 到未指定位置", 听起来像用户没说位置, 而不是"你说的位置有歧义"。
-    if loc_ambig and intent in {"take_out", "put_in", "consume", "create_item"}:
-        base["needs_confirmation"] = True
-        base["pending_action"] = {
-            "intent": intent,
-            "item_id": parsed.get("item_id"),
-            "item_name": parsed.get("item_name"),
-            "location_name": parsed.get("location_name"),
-            "location_options": [
-                {"location_id": l.id, "name": l.name, "path": location_path(l)}
-                for l in loc_ambig
-            ],
-            "quantity": int(parsed.get("quantity") or 1),
-        }
-        base["speech"] = (
-            f"位置「{parsed.get('location_name')}」不明确, "
-            f"有 {len(loc_ambig)} 个候选, 没执行")
+    if has_mutation:
+        # 直接执行走的也是这份方案, 认成哪一件只有一套规则。曾经各写各的: "把7号电池放进浴室柜子",
+        # 方案说要新建, 直接执行却给 5号电池 加了一件, 还把它搬进了浴室。
+        plan = plan_operations(db, text, ops, base)
+        todo = [o for o in plan["operations"] if o["pending"]]
+        if todo and (plan_only or any(undecided(o) for o in todo)):
+            return plan         # 有一条要人拿主意, 整句都先不做, 免得做一半留一半
+        doable = [_describe(o) for o in todo if o["selected"] != OPT_SKIP]
+        if doable and confidence < threshold:
+            answers = [o["speech"] for o in plan["operations"] if not o["pending"]]
+            plan.update(stage="direct", plan_id=None, operations=[],
+                        pending_action={"intent": plan["intent"], "operations": ops},
+                        speech="; ".join([*answers, f"我不太确定, 是要{'、'.join(doable)}吗"]))
+            return plan
+        return _execute_plan(db, text, plan)
+    if len(ops) > 1:            # 一次问好几样东西在哪
+        rows = [_do_find(db, op) for op in ops]
+        hits = [c["item_id"] for r in rows
+                for c in (r["candidates"] if r["matched_by"] == "exact" else r["candidates"][:1])]
+        base.update(intent="find", operations=rows, speech="; ".join(r["speech"] for r in rows),
+                    candidates=_cand_dicts(_items_by_id(db, hits)))
         return base
+    if ops:
+        # 单条的查找也可能写在数组里, 折回顶层字段往下走。
+        intent = base["intent"] = parsed["intent"] = ops[0]["intent"]
+        for key in ("item_id", "item_name"):
+            if ops[0].get(key) is not None:
+                parsed[key] = ops[0][key]
 
     # Build candidate display.
     cand_ids = parsed.get("candidates") or []
     if parsed.get("item_id") and parsed["item_id"] not in cand_ids:
         cand_ids = [parsed["item_id"], *cand_ids]
-    # For assist intent, treat recommendations as the canonical candidate list.
-    if intent == "assist":
-        cand_ids = list(rec_purpose_by_id.keys()) or cand_ids
-    candidates_objs = _candidate_objects(db, cand_ids, text)
-    base["candidates"] = [
-        {
-            "item_id": it.id,
-            "item_name": it.name,
-            "location_path": location_path(it.location) if it.location else None,
-            "score": 1.0 - (idx * 0.1),
-        }
-        for idx, it in enumerate(candidates_objs)
-    ]
-    if rec_purpose_by_id:
-        # Order recommendations to match the candidate sort, then trail any extras.
-        ordered_ids = [it.id for it in candidates_objs if it.id in rec_purpose_by_id]
-        for rid in rec_purpose_by_id:
-            if rid not in ordered_ids:
-                ordered_ids.append(rid)
-        base["recommendations"] = [
-            {"item_id": rid, "purpose": rec_purpose_by_id.get(rid, "")}
-            for rid in ordered_ids
-        ]
+    candidates_objs = (_find_targets(db, text, parsed, cand_ids) if intent == "find"
+                       else _items_by_id(db, cand_ids))
+    base["candidates"] = _cand_dicts(candidates_objs)
 
-    if intent == "assist":
-        if not base["speech"]:
-            names = [c["item_name"] for c in base["candidates"][:5]]
-            base["speech"] = f"家里可能用得上的有: {', '.join(names) or '暂时没找到合适的'}"
-        return base
-
-    # Low confidence -> ask the user to confirm rather than mutating data.
-    if intent in {"take_out", "put_in", "consume"} and confidence < threshold:
-        base["needs_confirmation"] = True
-        base["pending_action"] = {
-            "intent": intent,
-            "item_id": parsed.get("item_id"),
-            "location_id": parsed.get("location_id"),
-            "quantity": int(parsed.get("quantity") or 1),
-        }
-        if not speech:
-            top = candidates_objs[0].name if candidates_objs else "这个物品"
-            verb = {"take_out": "取出", "put_in": "存放", "consume": "消耗"}[intent]
-            base["speech"] = f"我不太确定,你是想{verb}{top}吗"
-        return base
-
-    # Execute.
     if intent == "find":
         if candidates_objs:
             top = candidates_objs[0]
@@ -1474,24 +1504,10 @@ def execute_intent(
             # likely wants to know all of them ("X 在 N 个地方").
             same_name = [c for c in candidates_objs if c.name == top.name]
             if len(same_name) >= 2:
-                place_list = []
-                for c in same_name:
-                    p = location_path(c.location) or "未登记位置"
-                    place_list.append(f"{p} (×{c.quantity})")
-                base["speech"] = (
-                    f"{top.name}在 {len(same_name)} 个地方都有: " + " ; ".join(place_list)
-                )
+                base["speech"] = _where(same_name)
                 # Make sure the result's `candidates` includes ALL these same-name matches
                 # so the frontend can highlight every one in 3D.
-                base["candidates"] = [
-                    {
-                        "item_id": c.id,
-                        "item_name": c.name,
-                        "location_path": location_path(c.location) if c.location else None,
-                        "score": 1.0 - (i * 0.05),
-                    }
-                    for i, c in enumerate(same_name)
-                ]
+                base["candidates"] = _cand_dicts(same_name)
             else:
                 loc = location_path(top.location) or "未登记位置"
                 if not speech:
@@ -1504,7 +1520,8 @@ def execute_intent(
             # 单条 find 是空的, 前端那块区域就莫名其妙地空着。
             base["operations"] = [_single_op(
                 "find", top, 1, executed=True,
-                matched_by="exact" if parsed.get("item_id") else "fuzzy",
+                matched_by="exact" if parsed.get("item_id") or top in _same_name_items(
+                    db, parsed.get("item_name") or "") else "fuzzy",
                 candidates=base["candidates"] or None, speech=base["speech"],
             )]
         else:
@@ -1517,109 +1534,6 @@ def execute_intent(
         return base
 
     if intent == "list":
-        return base
-
-    if intent == "create_item":
-        name = (parsed.get("item_name") or "").strip()
-        if not name:
-            base["speech"] = speech or "请告诉我物品名称"
-            base["intent"] = "unknown"
-            return base
-        qty = int(parsed.get("quantity") or 1)
-        loc_id = parsed.get("location_id")
-
-        # 用户说"新增/新建 X" 时不做任何合并 —— 他要的就是一条新档案。
-        # 其余情况(模型自己选了 create_item)沿用同名合并, 避免重复档案。
-        if parsed.get("force_new"):
-            item, tx = _create_item_forced(db, name, qty, loc_id)
-            merged = False
-        else:
-            item, tx, merged = _create_or_merge_item(db, name, qty, loc_id)
-        db.commit()
-        db.refresh(tx)
-        base["executed"] = True
-        base["transaction_id"] = tx.id
-        loc_text = location_path(item.location) if item.location else "未指定位置"
-        if merged:
-            base["speech"] = speech or f"已找到同名物品,已将数量+{qty},现在{item.name}共{item.quantity}个,位置:{loc_text}"
-        else:
-            base["speech"] = speech or f"记下啦,{name}放在{loc_text}了"
-        base["operations"] = [_single_op(
-            "create_item", item, qty, executed=True, tx_id=tx.id,
-            matched_by="exact" if merged else "created", speech=base["speech"],
-        )]
-        return base
-
-    if intent == "delete_item":
-        # 唯一不立即执行的动作 —— Item.transactions 是 cascade delete-orphan,
-        # 真删会连带抹掉全部历史流水且无法还原。只解析目标, 等前端确认。
-        item_id = parsed.get("item_id")
-        if not item_id and candidates_objs:
-            item_id = candidates_objs[0].id
-        item = db.get(models.Item, item_id) if item_id else None
-        if not item:
-            base["intent"] = "unknown"
-            base["speech"] = speech or "没找到要删除的物品"
-            return base
-        loc_text = location_path(item.location) if item.location else "未登记位置"
-        base["speech"] = f"要永久删除{item.name}({loc_text})吗?确认后不可恢复"
-        base["operations"] = [_single_op(
-            "delete_item", item, 1, pending=True,
-            matched_by="exact" if parsed.get("item_id") else "fuzzy",
-            candidates=base["candidates"] or None, speech=base["speech"],
-        )]
-        return base
-
-    if intent in {"take_out", "put_in", "consume"}:
-        item_id = parsed.get("item_id")
-        if not item_id and candidates_objs:
-            item_id = candidates_objs[0].id
-        if not item_id:
-            name = (parsed.get("item_name") or "").strip()
-            if intent == "put_in" and name:
-                # 不许静默建档 —— 与批量路径 (_execute_batch) 一致: 没明说是新东西就先问,
-                # 单条(这里)和多条不能一个默默新建一个不建, 表现必须一样。
-                qty = int(parsed.get("quantity") or 1)
-                base["needs_confirmation"] = True
-                # 不能复用模型给的 speech —— 那句"已存入"是模型以为会执行才说的,
-                # 这里什么都没写库, 说了就是骗用户。botflow 只认 needs_confirmation
-                # 来决定要不要存待确认, 问了就必须让这个问题可被回答。
-                base["speech"] = f"库里没有{name}, 要新建吗"
-                base["operations"] = [_single_op(
-                    intent, None, qty, pending=True, matched_by="none",
-                    candidates=base["candidates"] or None, speech=base["speech"],
-                )]
-                base["operations"][0]["item_name"] = name
-                return base
-            base["intent"] = "unknown"
-            base["speech"] = speech or "没找到这个物品,要不要先创建一个"
-            return base
-        item: models.Item | None = db.get(models.Item, item_id)
-        if not item:
-            base["intent"] = "unknown"
-            base["speech"] = "物品不存在了"
-            return base
-        qty = int(parsed.get("quantity") or 1)
-        tx = _apply_stock_op(db, intent, item, qty, parsed.get("location_id"))
-        db.commit()
-        db.refresh(tx)
-        base["executed"] = True
-        base["transaction_id"] = tx.id
-        if not base["speech"]:
-            if intent == "take_out":
-                base["speech"] = f"已取出{item.name} {qty}个,用完记得归位哦,当前余量{item.quantity}"
-            elif intent == "consume":
-                base["speech"] = f"已记录用完{item.name} {qty}个,剩{item.quantity}个"
-            else:
-                loc_text = location_path(item.location) if item.location else "原位置"
-                base["speech"] = f"好的,已存入{item.name} {qty}个到{loc_text},现在共{item.quantity}件"
-        # LLM 直接给了 item_id 才算 exact; 否则是从搜索结果里取的 top-1 —— 标 fuzzy,
-        # 前端会打"猜的"角标提示用户复核。
-        base["operations"] = [_single_op(
-            intent, item, qty, executed=True, tx_id=tx.id,
-            matched_by="exact" if parsed.get("item_id") else "fuzzy",
-            candidates=base["candidates"] or None, speech=base["speech"],
-        )]
         return base
 
     # unknown

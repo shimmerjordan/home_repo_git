@@ -122,7 +122,7 @@ async def _handle_update(update: dict[str, Any], cfg) -> None:
                             "怎么帮你? 试试 充电宝在哪 / 我刚拿了卷尺 / 我发烧了")
         return
 
-    app_log.info("telegram from=%s text=%r", user_id, text[:120])
+    app_log.info("telegram chat=%s from=%s text=%r", chat_id, user_id, text[:120])
 
     db = SessionLocal()
     try:

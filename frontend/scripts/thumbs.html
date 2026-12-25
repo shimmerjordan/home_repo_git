@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>家具缩略图</title>
+<style>body { margin: 0 } #host { position: relative; width: 640px; height: 480px }</style>
+<div id="host"></div>
+<script type="module">
+// 用应用自己的 3D 引擎把目录里的家具一件件画出来。由 scripts/thumbs.mjs 打开, 平时用不到。
+import { Vector3 } from 'three'
+import { CATALOG } from '/src/composables/furnishing.js'
+import { createViewer } from '/src/scene3d/viewer.js'
+
+const only = new URLSearchParams(location.search).get('only')?.split(',')
+const host = document.getElementById('host'), viewer = createViewer(host), RAD = Math.PI / 180
+const W = 320, H = 240
+viewer.setQuality(false)
+const frame = () => new Promise((r) => setTimeout(r, 15))
+
+for (const { key, name, kind, geometry: g } of CATALOG.flatMap((c) => c.items)) {
+  if (only && !only.includes(key)) continue
+  viewer.setData({ locations: [{ id: 1, name, kind, parent_id: null, geometry: { ...g, x: 0, y: 0, z: 0, faced: 0 } }], items: [] })
+  viewer.controls.maxDistance = 60          // 平时不让退得比全屋还远, 这里只有一件东西, 会把高柜子裁掉
+  // 高的平着看, 矮的俯视一点; 再退到刚好装满画面
+  const el = (g.h > 1.2 ? 14 : g.h > 0.6 ? 20 : 26) * RAD, az = 30 * RAD, at = new Vector3(0, g.h * 0.48, 0)
+  const fits = (dist) => {
+    viewer.setView({ target: at, dist, az, el })
+    viewer.camera.updateMatrixWorld()
+    return [-1, 1].every((x) => [0, 1].every((y) => [-1, 1].every((z) => {
+      const p = new Vector3(x * g.w / 2, y * g.h, z * g.d / 2).project(viewer.camera)
+      return Math.abs(p.x) < 0.84 && p.y < 0.84 && p.y > -0.8
+    })))
+  }
+  let near = 0.2, far = 30
+  for (let i = 0; i < 24; i++) { const mid = (near + far) / 2; if (fits(mid)) far = mid; else near = mid }
+  fits(far)
+  viewer.wake()
+  for (let i = 0; i < 400 && (i < 20 || !viewer.settled); i++) await frame()
+  viewer.pipeline.composite(0)
+  const out = Object.assign(document.createElement('canvas'), { width: W, height: H }), c = out.getContext('2d')
+  c.imageSmoothingQuality = 'high'
+  c.drawImage(viewer.renderer.domElement, 0, 0, W, H)
+  await fetch(`/thumb?key=${key}`, { method: 'POST', body: await new Promise((r) => out.toBlob(r, 'image/webp', 0.82)) })
+}
+await fetch('/thumb?done', { method: 'POST' })
+</script>

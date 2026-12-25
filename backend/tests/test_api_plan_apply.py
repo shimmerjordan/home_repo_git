@@ -158,6 +158,33 @@ class ApiPlanApplyTest(unittest.TestCase):
                 self.assertIn("message", r.json())
         self._run(go())
 
+    def test_undo_restock_keeps_imported_item(self):
+        """CSV 导入的物品没有流水。给它补一次货再撤销, 只该减回去, 不能把物品删掉。"""
+        async def go():
+            from datetime import datetime, timedelta
+            from app import models
+            from app.database import SessionLocal
+            db = SessionLocal()
+            old = models.Item(name="导入的胶带", quantity=2, created_at=datetime.now() - timedelta(days=3))
+            db.add(old); db.commit()
+            item_id = old.id
+            db.close()
+            async with self._client() as c:
+                tx = (await c.post(f"/api/items/{item_id}/transactions", json={
+                    "item_id": item_id, "action": "put_in", "quantity": 1})).json()
+                r = await c.post("/api/revise/undo", json={"transaction_id": tx["id"]})
+                self.assertEqual(r.status_code, 200, r.text)
+                kept = await c.get(f"/api/items/{item_id}")
+                self.assertEqual(kept.status_code, 200, "物品被一起删掉了")
+                self.assertEqual(kept.json()["quantity"], 2)
+
+                # 手动新建的那条仍然连物品一起撤
+                made = (await c.post("/api/items", json={"name": "刚建的胶带", "quantity": 1})).json()
+                txs = (await c.get(f"/api/items/{made['id']}/transactions")).json()
+                await c.post("/api/revise/undo", json={"transaction_id": txs[0]["id"]})
+                self.assertEqual((await c.get(f"/api/items/{made['id']}")).status_code, 404)
+        self._run(go())
+
     def test_consume_action_decrements_quantity(self):
         """T4 修复 1: 收敛到 apply_quantity_delta 之前, record_transaction 的
         take_out/put_in/adjust 三个 if/elif 都不认 consume, 会插入一条流水但
@@ -221,6 +248,28 @@ class ApiPlanApplyTest(unittest.TestCase):
             self._run(go())
         finally:
             store.update({"voice": {"confirm_before_apply": True}})
+
+    def test_missing_condition_falls_back_to_plan(self):
+        """关了逐条确认, 但库里没有这件: 传没传 plan_only 都拿到能挑的方案, 都没写库。"""
+        from app.config import store
+        store.update({"voice": {"confirm_before_apply": False}})
+        parsed = {"intent": "put_in", "item_name": "量子计算机", "quantity": 1,
+                  "confidence": 0.95, "speech": "已存入", "candidates": [], "operations": []}
+        try:
+            async def go():
+                async with self._client() as c:
+                    body = {"text": "放一台量子计算机"}
+                    self._fake_parse(dict(parsed))
+                    web = (await c.post("/api/voice/intent", json={**body, "context": {"plan_only": True}})).json()
+                    self._fake_parse(dict(parsed))
+                    bare = (await c.post("/api/voice/intent", json=body)).json()
+                    return web, bare
+            answers = self._run(go())
+        finally:
+            store.update({"voice": {"confirm_before_apply": True}})
+        for r in answers:
+            self.assertEqual((r["stage"], r["executed"]), ("plan", False))
+            self.assertEqual(r["operations"][0]["selected"], "new")
 
     def test_search_can_include_depleted_items(self):
         """按名字搜一个库存为 0 的物品, 传了 include_depleted 就必须搜得到。

@@ -41,6 +41,8 @@ class Item(Base):
     # If both nulls, Scene3D auto-grids the item.
     pos_x = Column(Float, nullable=True)
     pos_z = Column(Float, nullable=True)
+    # 按哪个名字自动补全过 (services/enrich.py)。补上了、没什么可补、撤销了都算, 改名才重来。
+    enriched_for = Column(String(200), default="")
     created_at = Column(DateTime, default=datetime.now)
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
 
@@ -71,11 +73,18 @@ class Transaction(Base):
 
     id = Column(Integer, primary_key=True)
     item_id = Column(Integer, ForeignKey("items.id"), nullable=False, index=True)
-    action = Column(String(20), nullable=False)  # take_out / put_in / adjust
+    action = Column(String(20), nullable=False)  # take_out / put_in / consume / adjust / move
     quantity = Column(Integer, default=1)
+    # 这次放到了哪 / 从哪拿的。存入时没说放哪就是 NULL, 那时东西还在 from_location。
     location_id = Column(Integer, ForeignKey("locations.id"), nullable=True, index=True)
+    # 这次操作之前的样子, 撤销照着还。NULL = 加这两列之前的老流水; 位置的 0 = 当时没登记位置。
+    from_quantity = Column(Integer, nullable=True)
+    from_location_id = Column(Integer, nullable=True)
     note = Column(Text, default="")
     created_at = Column(DateTime, default=datetime.now, index=True)
 
     item = relationship("Item", back_populates="transactions")
     location = relationship("Location")
+    from_location = relationship(
+        "Location", viewonly=True,
+        primaryjoin="foreign(Transaction.from_location_id) == Location.id")

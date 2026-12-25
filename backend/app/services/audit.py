@@ -17,7 +17,7 @@ from .. import models
 
 # Geometry diff is noisy when serialised whole. Compute it field-by-field so the
 # audit shows e.g. "w: 0.5 → 0.6" not the full nested blob.
-_GEOM_FIELDS = ("x", "y", "z", "w", "h", "d", "rot", "color", "levels", "level", "slot", "polygon")
+_GEOM_FIELDS = ("x", "y", "z", "w", "h", "d", "rot", "color", "levels", "tiers", "level", "slot", "polygon")
 
 
 def _flatten_geometry(g: Any) -> dict:
@@ -62,8 +62,8 @@ _ACTION_VERB = {"create": "新建", "update": "修改", "delete": "删除", "res
 _ENTITY_LABEL = {"location": "位置", "item": "物品", "transaction": "流水"}
 
 
-def _build_summary(entity_type: str, action: str, name: str, changes: dict) -> str:
-    verb = _ACTION_VERB.get(action, action)
+def _build_summary(entity_type: str, action: str, name: str, changes: dict, source: str = "") -> str:
+    verb = "自动补全" if source == "enrich" and action == "update" else _ACTION_VERB.get(action, action)
     label = _ENTITY_LABEL.get(entity_type, entity_type)
     base = f"{verb}{label} 「{name}」" if name else f"{verb}{label}"
     if action == "update":
@@ -86,20 +86,25 @@ def log(
     before: dict | None = None,
     after: dict | None = None,
     source: str = "ui",
+    batch: str = "",
 ) -> None:
     """Insert one audit row. Commits the row immediately so it survives even if
     the surrounding business-logic transaction later fails (we'd rather log a
-    spurious attempt than miss a real change)."""
+    spurious attempt than miss a real change).
+
+    batch: 一次自动补全里的几条共用一个编号, 撤销整批靠它 (services/enrich.py)。"""
     changes = diff(before, after)
     if not changes and action == "update":
         return  # nothing actually changed; skip noise
+    if batch:
+        changes["_batch"] = batch
     entry = models.AuditLog(
         entity_type=entity_type,
         entity_id=entity_id,
         entity_name=(name or "")[:200],
         action=action,
         changes=json.dumps(changes, ensure_ascii=False, default=str),
-        summary=_build_summary(entity_type, action, name, changes),
+        summary=_build_summary(entity_type, action, name, changes, source),
         source=source,
     )
     db.add(entry)

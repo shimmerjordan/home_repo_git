@@ -6,30 +6,11 @@
 """
 from __future__ import annotations
 
-from typing import Any
-
 from ..config import AppConfig
 from ..llm import intent as I
 from ..llm.client import LLMError
 from . import botfmt, pending, risk
 from .logbuffer import app_log
-
-
-def _decisions_from_plan(plan: dict[str, Any]) -> list[dict[str, Any]]:
-    """把方案里每条的 selected 变成 apply 要的 decision。"""
-    out = []
-    for op in plan.get("operations") or []:
-        if op.get("intent") == "find":
-            continue
-        out.append({
-            "intent": op.get("intent"),
-            "option_key": op.get("selected") or "skip",
-            "new_item_name": op.get("new_name_default") or op.get("item_name"),
-            "location_id": op.get("location_id"),
-            "location_name": op.get("location_name"),
-            "quantity": op.get("quantity") or 1,
-        })
-    return out
 
 
 async def handle_bot_message(
@@ -53,7 +34,7 @@ async def handle_bot_message(
         base.pop("candidates", None)
         base.pop("recommendations", None)
         result = I.apply_operations(db, plan.get("_text") or "",
-                                    _decisions_from_plan(plan), base)
+                                    I.decisions_from_plan(plan), base)
         db.commit()
         return botfmt.format_result(result)
 

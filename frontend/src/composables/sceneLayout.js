@@ -1,8 +1,9 @@
 // Geometry helpers shared by Scene3D, PlanEditor, and BuildingPanel.
-// Each location has a geometry { x, y, z, w, h, d, rot, color, levels?, level? } in meters.
+// Each location has a geometry { x, y, z, w, h, d, rot, color, levels?, level?, tiers? } in meters.
 // - x, y, z are RELATIVE to the parent's anchor (bottom-center of the parent box).
 // - For containers with `levels > 1` (shelves, cabinets), the children specify `level`
 //   and we compute their y from the level instead of their stored y.
+// - `tiers` (见下面"分层") 说的是每一层多高、隔成几格、什么门面; 没有就是平均分的 levels 层。
 
 // `container=true` → can host children (items or nested storage)
 // `levels`          → default shelf count (0 = single compartment)
@@ -49,58 +50,23 @@ export function catalogFor(kind) {
   return FURNITURE_CATALOG.find((c) => c.kind === kind) || null
 }
 
-// 位置的展示图标。全站唯一一份 —— 位置树、文件夹视图、2D/3D 画布都从这里取。
-// 以前位置页各自抄了一份只有五六种的表, 于是冰箱、衣柜、书桌、洗衣机在位置树里
-// 一律显示成 📍。
-export function iconFor(kind) {
-  return catalogFor(kind)?.icon || '📍'
-}
-
-// 类型下拉的选项。直接由目录派生, 新增一种家具就自动出现在位置页的类型选择里,
-// 不会再出现"3D 页能建冰箱、位置页却改不成冰箱"这种两边不同步。
+// 类型下拉的选项, 由目录派生: 新增一种家具就自动出现在选择里。
 // `other` 不在目录里 (它没有几何默认值, 是老数据的兜底 kind), 单独补在末尾。
 export const KIND_OPTIONS = [
-  ...FURNITURE_CATALOG.map((c) => ({
-    value: c.kind,
-    icon: c.icon,
-    label: c.kind === 'home' ? `${c.label} (顶层)` : c.label,
-  })),
-  { value: 'other', icon: '📍', label: '其他' },
+  ...FURNITURE_CATALOG.map((c) => ({ value: c.kind, label: c.label, group: c.isHome || c.isRoom ? '空间' : c.container ? '能放东西' : '家具家电' })),
+  { value: 'other', label: '其他', group: '家具家电' },
 ]
+export const kindLabel = (kind) => KIND_OPTIONS.find((o) => o.value === kind)?.label || '其他'
+
+// 早先的版本会把类型的默认色一起存进数据, 那些不算"用户挑过颜色"。
+const STOCK_COLORS = new Set([...FURNITURE_CATALOG.map((c) => c.color), '#64748b'])
+export function ownColor(loc) {
+  const c = loc.geometry?.color
+  return c && !STOCK_COLORS.has(String(c).toLowerCase()) ? c : null
+}
 
 function defaultsFor(kind) {
   return KIND_DEFAULTS[kind] || KIND_DEFAULTS.other
-}
-
-// Build a human-readable breadcrumb of where a location lives in the hierarchy,
-// surfacing its level/slot inside its parent so the user can find it physically.
-// Example output: "客厅 / 客厅收纳柜 / 第2层第3个 / 收纳箱"
-export function describeLocationChain(targetLocId, locations) {
-  if (!targetLocId) return ''
-  const byId = new Map(locations.map((l) => [l.id, l]))
-  const chain = []
-  let cur = targetLocId
-  const seen = new Set()
-  while (cur && !seen.has(cur)) {
-    seen.add(cur)
-    const loc = byId.get(cur)
-    if (!loc) break
-    chain.unshift(loc)
-    cur = loc.parent_id
-  }
-  const parts = []
-  for (const loc of chain) {
-    const g = loc.geometry || {}
-    const lvl = +g.level || 0
-    const slot = +g.slot || 0
-    // Insert a "level/slot" segment BEFORE the loc name, so the breadcrumb reads
-    // "parent → 第N层第M个 → loc"
-    if (lvl && slot) parts.push(`第${lvl}层第${slot}个`)
-    else if (lvl) parts.push(`第${lvl}层`)
-    else if (slot) parts.push(`第${slot}个`)
-    parts.push(loc.name)
-  }
-  return parts.join(' / ')
 }
 
 // Best-effort detection of mobile / touch / low-power devices so we can default
@@ -254,6 +220,37 @@ export function pointInPolygon(px, pz, poly) {
   return inside
 }
 
+// ---------- 分层 ----------
+// geometry.tiers: 从下往上每一层 { h, cols, front }。h 只看比例, 改了总高就跟着伸缩; cols 是竖着隔成几格。
+export const FRONTS = { open: '敞开', door: '柜门', glass: '玻璃门', drawer: '抽屉' }
+export const MAX_TIERS = 12, MAX_COLS = 6
+// 能自己配层高、隔断和门面的家具
+export const tierable = (kind) => /^(shelf|cabinet|wardrobe|drawer)$/.test(kind)
+
+// 床头柜这类小矮柜平时是抽屉, 其余柜子是柜门
+export const isStand = ({ name = '', w, h, y = 0 }) =>
+  y < 0.9 && !/吊柜|壁柜|镜/.test(name) && (/床头|(^|[^餐])边柜|边几/.test(name) || (h < 0.65 && w < 0.7))
+export const usualFront = (spec) => (spec.kind === 'shelf' ? 'open' : spec.kind === 'drawer' || (spec.kind === 'cabinet' && isStand(spec)) ? 'drawer' : 'door')
+
+function tiersIn(raw, h) {
+  if (!Array.isArray(raw) || !raw.length) return null
+  const list = raw.slice(0, MAX_TIERS).map((t) => ({
+    h: +t?.h > 0 ? +t.h : 0.3,
+    cols: Math.max(1, Math.min(MAX_COLS, Math.round(+t?.cols) || 1)),
+    front: FRONTS[t?.front] ? t.front : 'open',
+  }))
+  const sum = list.reduce((n, t) => n + t.h, 0)
+  return list.map((t) => ({ ...t, h: t.h / sum * h }))
+}
+// 每一层的底离柜子底部多高, 最后一个是柜顶: [0, 0.4, 0.9, 1.8]
+export function levelEdges({ h, levels, tiers }) {
+  const n = Math.max(1, tiers?.length || levels || 1)
+  if (!tiers) return Array.from({ length: n + 1 }, (_, i) => h * i / n)
+  const sum = tiers.reduce((a, t) => a + t.h, 0), out = [0]
+  for (const t of tiers) out.push(out[out.length - 1] + t.h * h / sum)
+  return out
+}
+
 export function effectiveGeometry(loc) {
   const def = defaultsFor(loc.kind)
   const g = loc.geometry || {}
@@ -264,16 +261,18 @@ export function effectiveGeometry(loc) {
     const bb = polygonBBox(poly)
     if (bb) { w = bb.w || w; d = bb.d || d }
   }
+  const h = +g.h || def.h, tiers = tiersIn(g.tiers, h)
   return {
     x: +g.x || 0,
     y: +g.y || 0,
     z: +g.z || 0,
     w,
-    h: +g.h || def.h,
+    h,
     d,
     rot: +g.rot || 0,
     color: g.color || def.color,
-    levels: Number.isFinite(+g.levels) ? +g.levels : (def.levels || 0),
+    levels: tiers ? tiers.length : Number.isFinite(+g.levels) ? +g.levels : (def.levels || 0),
+    ...(tiers && { tiers }),
     level: +g.level || 0,
     slot: +g.slot || 0,
     polygon: poly,
@@ -281,20 +280,22 @@ export function effectiveGeometry(loc) {
   }
 }
 
+// 柜子里的东西站在柜子正面看有多宽: 自己转过 90° 的、柜子自动转过身的, 看到的宽是数据里的深
+export const seenWidth = (g, face = 0) => (Math.abs(Math.round((g.rot - face) / 90)) % 2 ? g.d : g.w)
+
 // Total width of children sharing the same parent + level (including those without slot).
 export function levelUsage(locations, parentId, level) {
   const kids = locations.filter((l) => l.parent_id === parentId && (+l.geometry?.level || 0) === level)
   let used = 0
-  for (const k of kids) used += effectiveGeometry(k).w
+  for (const k of kids) used += seenWidth(effectiveGeometry(k))
   return { used, count: kids.length, kids }
 }
 
-// y of a child's anchor (= bottom of its box) given its parent's height/levels and its own level.
+// y of a child's anchor (= bottom of its box) given its parent's effectiveGeometry and its own level.
 // level is 1-based; level 1 = bottom shelf surface.
-export function levelY(parentH, levels, level) {
-  if (!levels || levels < 2 || !level) return 0
-  const layerH = parentH / levels
-  return (level - 1) * layerH
+export function levelY(parentGeo, level) {
+  const n = parentGeo.levels
+  return !n || n < 2 || !level ? 0 : levelEdges(parentGeo)[Math.min(level, n) - 1]
 }
 
 // Default y for a NEW child being placed inside `parentLoc`. Caller passes optional `level`
@@ -303,9 +304,34 @@ export function defaultChildY(parentLoc, level = 0) {
   if (!parentLoc) return 0
   const cat = catalogFor(parentLoc.kind)
   const pg = effectiveGeometry(parentLoc)
-  if (pg.levels >= 2 && level) return levelY(pg.h, pg.levels, level)
+  if (pg.levels >= 2 && level) return levelY(pg, level)
   if (cat?.placement === 'top') return pg.h          // stack on top of desk/table
   return 0                                            // inside (room floor or container bottom)
+}
+
+// 隔开的层: 横向落在第几格 (从左数), 以及放在第几格时横向在哪 —— 第几格说了算, x 正好在这一格里就照 x, 不然放正中
+export const cellAt = (width, cols, x) => Math.max(1, Math.min(cols, Math.floor((x / width + 0.5) * cols) + 1))
+export function xInCell(width, cols, slot, x, w) {
+  const cell = width / cols, mid = cell * (Math.min(slot, cols) - 0.5) - width / 2
+  return Math.abs(x - mid) <= Math.max(0, (cell - w) / 2) + 0.005 ? x : mid
+}
+
+// 把一层里的东西排开 (给的是从左到右各有多宽)。没隔开的层只记左起第几个, 一个挨一个;
+// 隔开的层先分进各格 —— 格子够就一格一个, 不够就按宽度匀 —— 再在格子里摆匀, 放不下才叠着一点
+export function spreadRow(width, cols, sizes) {
+  if (cols < 2) return sizes.map((_, i) => ({ slot: i + 1 }))
+  const cell = width / cols, total = sizes.reduce((n, w) => n + w, 0), rows = Array.from({ length: cols }, () => []), out = []
+  let used = 0
+  sizes.forEach((w, i) => {
+    rows[sizes.length <= cols ? i : Math.min(cols - 1, Math.floor(((used + w / 2) / total) * cols))].push(i)
+    used += w
+  })
+  rows.forEach((row, c) => {
+    const spare = cell - row.reduce((n, i) => n + sizes[i], 0), gap = spare > 0 ? spare / (row.length + 1) : row.length > 1 ? spare / (row.length - 1) : 0
+    let x = c * cell - width / 2 + Math.max(0, gap)
+    for (const i of row) { out[i] = { slot: c + 1, x: x + sizes[i] / 2 }; x += sizes[i] + gap }
+  })
+  return out
 }
 
 // Walk parent chain → world coords WITH composed rotation. `info.y` is the
@@ -331,8 +357,10 @@ export function buildWorldMap(locations) {
 
     if (parent?.geo) {
       if (parent.geo.levels >= 2 && g.level) {
-        yOff = levelY(parent.geo.h, parent.geo.levels, g.level)
-        if (g.slot) {
+        yOff = levelY(parent.geo, g.level)
+        const cols = parent.geo.tiers?.[g.level - 1]?.cols || 1
+        if (g.slot && cols > 1) xOff = xInCell(parent.geo.w, cols, g.slot, g.x, seenWidth(g))
+        else if (g.slot) {
           const sibs = locations
             .filter((l) => l.parent_id === loc.parent_id
               && (+l.geometry?.level || 0) === g.level
@@ -340,9 +368,9 @@ export function buildWorldMap(locations) {
             .sort((a, b) => (+a.geometry.slot) - (+b.geometry.slot))
           let cursor = -parent.geo.w / 2
           for (const s of sibs) {
-            const sg = effectiveGeometry(s)
-            if (s.id === loc.id) { xOff = cursor + sg.w / 2; break }
-            cursor += sg.w
+            const w = seenWidth(effectiveGeometry(s))
+            if (s.id === loc.id) { xOff = cursor + w / 2; break }
+            cursor += w
           }
         }
       }
@@ -358,44 +386,10 @@ export function buildWorldMap(locations) {
     const wy = base.y + yOff
     const rotDeg = (base.rotDeg || 0) + (g.rot || 0)
 
-    const out = { x: wx, y: wy, z: wz, geo: g, loc, rotDeg }
+    const out = { x: wx, y: wy, z: wz, geo: g, loc, rotDeg, off: [xOff, yOff, zOff] }
     result.set(id, out)
     return out
   }
   for (const l of locations) compute(l.id)
   return result
-}
-
-// Auto-arrange unset geometries (only used when user clicks the "auto-arrange" button).
-export function autoArrange(locations) {
-  const childrenOf = new Map()
-  for (const l of locations) {
-    const k = l.parent_id || 0
-    if (!childrenOf.has(k)) childrenOf.set(k, [])
-    childrenOf.get(k).push(l)
-  }
-  const updates = []
-  function placeChildren(parentId, parentGeo) {
-    const kids = childrenOf.get(parentId || 0) || []
-    kids.sort((a, b) => a.id - b.id)
-    const cols = Math.ceil(Math.sqrt(kids.length)) || 1
-    const cellW = parentGeo ? parentGeo.w / cols : 6
-    const cellD = parentGeo ? parentGeo.d / cols : 6
-    kids.forEach((k, i) => {
-      const g = effectiveGeometry(k)
-      const col = i % cols
-      const row = Math.floor(i / cols)
-      const startX = parentGeo ? -parentGeo.w / 2 + cellW / 2 : -((cols - 1) * cellW) / 2
-      const startZ = parentGeo ? -parentGeo.d / 2 + cellD / 2 : -((cols - 1) * cellD) / 2
-      const newGeo = {
-        x: startX + col * cellW, y: 0, z: startZ + row * cellD,
-        w: g.w, h: g.h, d: g.d, rot: 0, color: g.color,
-        levels: g.levels, level: g.level,
-      }
-      if (!k.geometry || !k.geometry.w) updates.push({ id: k.id, geometry: newGeo })
-      placeChildren(k.id, newGeo)
-    })
-  }
-  placeChildren(0, null)
-  return updates
 }

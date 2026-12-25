@@ -21,11 +21,12 @@ import shutil
 import sqlite3
 import tempfile
 import zipfile
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..config import CONFIG_PATH, WebDAVConfig, store
+from ..config import CONFIG_PATH, AppConfig, WebDAVConfig, store
 from ..database import engine
 from .logbuffer import LOG_DIR, app_log
 
@@ -65,17 +66,11 @@ def _sqlite_snapshot() -> bytes | None:
     db = _db_path()
     if not db or not db.exists():
         return None
-    tmp = Path(tempfile.mkstemp(suffix=".db")[1])
-    try:
-        src = sqlite3.connect(str(db))
-        dst = sqlite3.connect(str(tmp))
-        with dst:
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "storage.db"
+        with closing(sqlite3.connect(str(db))) as src, closing(sqlite3.connect(str(copy))) as dst:
             src.backup(dst)
-        src.close()
-        dst.close()
-        return tmp.read_bytes()
-    finally:
-        tmp.unlink(missing_ok=True)
+        return copy.read_bytes()
 
 
 def _export_json(zf: zipfile.ZipFile, arcname: str, rows: list[dict]) -> list[str]:
@@ -413,90 +408,174 @@ def delete_backup(name: str, cfg: WebDAVConfig | None = None) -> None:
 RESTORE_TARGETS = ("settings", "database", "logs")
 
 
-def _pre_restore_snapshot() -> str:
-    """恢复前把当前 DB + config 本地快照到 data/_pre_restore_<ts>/, 以便回滚。"""
+def local_snapshot(why: str) -> str:
+    """会改动一大片数据的操作 (恢复备份、导入表格) 动手之前, 先把当前 DB + config
+    存到 data/_pre_<why>_<ts>/, 以便回滚。"""
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    dest = _data_dir() / f"_pre_restore_{ts}"
+    dest = _data_dir() / f"_pre_{why}_{ts}"
     dest.mkdir(parents=True, exist_ok=True)
-    db = _db_path()
-    if db and db.exists():
-        shutil.copy2(db, dest / "storage.db")
+    snap = _sqlite_snapshot()
+    if snap is not None:
+        (dest / "storage.db").write_bytes(snap)
     if CONFIG_PATH.exists():
         shutil.copy2(CONFIG_PATH, dest / "config.json")
-    app_log.info("backup: 恢复前快照已存到 %s", dest)
+    app_log.info("backup: 动手前的快照已存到 %s", dest)
     return str(dest)
 
 
-def restore(archive_bytes: bytes, passphrase: str = "",
-            targets: list[str] | None = None) -> dict:
-    """从备份包恢复。targets 选择恢复哪些: settings / database / logs。
-    自动识别加密包并解密; 恢复前先本地快照。"""
-    targets = [t for t in (targets or list(RESTORE_TARGETS)) if t in RESTORE_TARGETS]
-    blob = archive_bytes
+def _open_archive(blob: bytes, passphrase: str) -> zipfile.ZipFile:
     if blob[:5] == _ENC_MAGIC:
         if not passphrase:
             raise ValueError("该备份已加密, 请提供解密口令")
         blob = decrypt_bytes(blob, passphrase)
+    try:
+        return zipfile.ZipFile(io.BytesIO(blob))
+    except zipfile.BadZipFile:
+        raise ValueError("这个文件不是备份包, 或者没有下载完整")
 
-    snapshot = _pre_restore_snapshot()
-    restored: list[str] = []
-    with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+
+def restore(archive_bytes: bytes, passphrase: str = "",
+            targets: list[str] | None = None, dry_run: bool = False) -> dict:
+    """从备份包恢复。targets 选择恢复哪些: settings / database / logs。
+    自动识别加密包并解密; 恢复前先本地快照。
+
+    先把要用的全读出来验过再动手: 以前是设置都换掉了才发现包里没有库, 恢复了一半。
+    dry_run 只说备份里有什么 (available + counts), 什么都不动。"""
+    targets = [t for t in (targets or list(RESTORE_TARGETS)) if t in RESTORE_TARGETS]
+    with _open_archive(archive_bytes, passphrase) as zf:
         names = set(zf.namelist())
         manifest = json.loads(zf.read("manifest.json")) if "manifest.json" in names else {}
+        settings = _read_settings(zf.read("config.json")) if "config.json" in names else None
+        logs = {Path(n).name: zf.read(n) for n in names if n.startswith("logs/") and not n.endswith("/")}
+        if "db/storage.db" in names:
+            library = zf.read("db/storage.db")                  # 主道: 裸 SQLite 快照 (NAS 版备份)
+        elif {"data/items.json", "data/locations.json"} <= names:
+            library = _database_from_json(zf, names)
+        else:
+            library = None
+    counts = _count_rows(library) if library else {}
+    if dry_run:
+        inside = {"settings": settings, "database": library, "logs": logs}
+        return {"ok": True, "dry_run": True, "available": [t for t in RESTORE_TARGETS if inside[t]],
+                "counts": counts, "manifest": manifest}
+    if "database" in targets and not library:
+        # 只勾了流水/审计组件的包恢复不了库。明确报错, 不能静默跳过, 否则用户会以为恢复成功了。
+        raise ValueError("这份备份里没有物品和位置, 恢复不了库存。它可能只勾选了流水、改动记录或者设置")
 
-        if "settings" in targets and "config.json" in names:
-            _restore_settings(zf.read("config.json"))
-            restored.append("settings")
-
-        if "database" in targets:
-            if "db/storage.db" in names:
-                # 主道: 裸 SQLite 快照 (NAS 版备份)。
-                _restore_database(zf.read("db/storage.db"))
-                restored.append("database")
-            else:
-                # 只勾了流水/审计组件的包不含裸库。明确报错, 不能静默跳过 ——
-                # 否则 restored 里没有 "database", 用户会以为恢复成功了。
-                raise ValueError(
-                    "备份包内没有裸 SQLite 快照 (db/storage.db), 无法恢复数据库。"
-                    "该包可能只勾选了流水或审计组件。"
-                )
-
-        if "logs" in targets:
-            log_files = [n for n in names if n.startswith("logs/")]
-            if log_files:
-                for n in log_files:
-                    (LOG_DIR / Path(n).name).write_bytes(zf.read(n))
-                restored.append("logs")
+    snapshot = local_snapshot("restore")
+    restored: list[str] = []
+    if "settings" in targets and settings:
+        # 小程序只存了模型、识别和网盘那几项, 其余的保留现在的
+        _restore_settings(settings, partial=manifest.get("source") == "miniprogram")
+        restored.append("settings")
+    if "database" in targets:
+        _restore_database(library)
+        restored.append("database")
+    if "logs" in targets and logs:
+        for name, raw in logs.items():
+            (LOG_DIR / name).write_bytes(raw)
+        restored.append("logs")
 
     app_log.info("backup: 恢复完成 targets=%s manifest=%s", restored, manifest.get("created_at"))
     return {"ok": True, "restored": restored, "snapshot": snapshot,
-            "manifest": manifest}
+            "counts": counts, "manifest": manifest}
 
 
-def _restore_settings(raw: bytes) -> None:
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_bytes(raw)
-    store.reload()  # 让运行中的 ConfigStore 重新读盘
+def _read_settings(raw: bytes) -> dict:
+    try:
+        data = json.loads(raw)
+        AppConfig(**data)
+        return data
+    except (ValueError, TypeError):
+        raise ValueError("备份里的设置读不懂, 什么都没有恢复")
 
 
-def _parse_dt(s):
+def _restore_settings(data: dict, partial: bool = False) -> None:
+    if partial:
+        dav = dict(data.get("webdav") or {})
+        if "dir" in dav:                                        # 小程序里叫 dir
+            dav["remote_dir"] = dav.pop("dir")
+        store.update({**data, "webdav": dav})
+    else:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        store.reload()  # 让运行中的 ConfigStore 重新读盘
+    # 机器人的令牌、备份的时间都可能变了, 和在设置页里改了一样, 马上生效
+    from . import feishu, telegram
+    for service in (telegram.reload, feishu.reload, reload):
+        try:
+            service()
+        except Exception as exc:
+            app_log.warning("backup: 恢复设置后重新连接失败: %s", exc)
+
+
+def _parse_dt(s) -> datetime | None:
+    """库里存的是本机时间, 不带时区; 小程序写的是 UTC ("...Z"), 换算过来。"""
     if not s:
         return None
     try:
-        return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
     except ValueError:
         return None
+    return dt.astimezone().replace(tzinfo=None) if dt.tzinfo else dt
 
 
-def _restore_database(snapshot: bytes) -> None:
+def _database_from_json(zf: zipfile.ZipFile, names: set[str]) -> bytes:
+    """包里没有整库快照 (小程序那版没有 SQLite) 时, 从 data/*.json 拼一个库出来, 后面照普通备份包走。"""
+    from sqlalchemy import DateTime, create_engine
+
+    from .. import models
+    from ..database import Base
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "storage.db"
+        fresh = create_engine(f"sqlite:///{path}")
+        Base.metadata.create_all(fresh)
+        with fresh.begin() as conn:
+            for name, model in (("locations", models.Location), ("items", models.Item),
+                                ("transactions", models.Transaction), ("audit", models.AuditLog)):
+                for row in json.loads(zf.read(f"data/{name}.json")) if f"data/{name}.json" in names else []:
+                    values = {}
+                    for col in model.__table__.columns:         # 没有的栏不写, 让建表时的默认值顶上
+                        value = row.get(col.name)
+                        if isinstance(value, (dict, list)):
+                            value = json.dumps(value, ensure_ascii=False)
+                        elif isinstance(col.type, DateTime):
+                            value = _parse_dt(value)
+                        if value is not None:
+                            values[col.name] = value
+                    conn.execute(model.__table__.insert().values(**values))
+        fresh.dispose()
+        return path.read_bytes()
+
+
+def _count_rows(library: bytes) -> dict[str, int]:
+    """备份里有多少东西。顺带确认这个库真的打得开。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "storage.db"
+        path.write_bytes(library)
+        with closing(sqlite3.connect(str(path))) as conn:
+            try:
+                return {t: conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in ("items", "locations", "transactions")}
+            except sqlite3.DatabaseError:
+                raise ValueError("备份里的库打不开, 什么都没有恢复")
+
+
+def _restore_database(library: bytes) -> None:
     db = _db_path()
     if not db:
         raise RuntimeError("当前不是 SQLite 后端, 无法用裸 DB 快照恢复")
-    engine.dispose()  # 断开连接池, 释放文件句柄
-    tmp = db.with_suffix(db.suffix + ".restore")
-    tmp.write_bytes(snapshot)
-    os.replace(tmp, db)
     from .. import migrations
+    from ..database import Base
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "storage.db"
+        path.write_bytes(library)
+        # 整库覆盖走 SQLite 自己的锁。直接换掉文件的话, 后台正好在写 (自动补全、机器人记账) 就会把新库弄坏。
+        with closing(sqlite3.connect(str(path))) as src, closing(sqlite3.connect(str(db))) as dst:
+            src.backup(dst)
+    engine.dispose()
+    Base.metadata.create_all(engine)
     migrations.run_all(engine)  # 与启动共用迁移, 旧库自动升级
 
 

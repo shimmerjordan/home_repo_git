@@ -3,7 +3,7 @@
   "short_name": "仓储",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0f172a",
-  "theme_color": "#0f172a",
+  "background_color": "#f2f2ef",
+  "theme_color": "#ffffff",
   "icons": []
 }

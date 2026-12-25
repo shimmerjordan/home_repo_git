@@ -1,44 +1,42 @@
-// Voice primitives. The state machine lives in VoicePanel; this file just exposes:
-//   - startWakeListening(onWake)   continuous SR that only fires when a wake word is heard
+// 语音的几样基本动作; 一次对话怎么一步步走在 useVoiceSession 里:
+//   - startWakeListening(onWake)   一直听着, 只有听到唤醒词才叫一声 (浏览器自带的识别)
 //   - stopWakeListening()
-//   - captureUtterance({timeout})  one-shot SR (or MediaRecorder→Whisper) returning text
-//   - listenYesNo({timeout})       one-shot SR with yes/no/unknown classification
-//   - speak(text)                  TTS that returns a Promise resolving on end
+//   - captureUtterance({timeout, onText})   听一句话, 说完自己停。边听边把听到的交给 onText
+//   - listenAnswer({timeout})      等一声"确定 / 取消 / 唤醒词"
+//   - finishCapture()              "说完了": captureUtterance 就此打住, 把已经听到的交出来
+//   - stopCapture()                上面两个不要了, 立刻收
+//   - speak(text)                  念出来, 念完才算完
 //   - cancelSpeak()
 //
-// Wake words are passed as a Vue ref so settings changes take effect without reload.
+// 听一句话有三种听法, 看 engine: local 边录边送到自己的服务器上认; whisper 录完整段交回去 (blob);
+// browser 浏览器自带的识别。前两种用 meter 打开的那份麦克风。
+// wakeWords 和 engine 都是 ref, 设置改了不用刷新页面。
 
-import { ref, onBeforeUnmount, unref } from 'vue'
+import { onBeforeUnmount, ref, unref } from 'vue'
+import { api } from '../api'
+import { dangling, dictate } from './dictate'
 
 const SR =
   typeof window !== 'undefined' &&
   (window.SpeechRecognition || window.webkitSpeechRecognition)
 
-const YES_WORDS = ['确定', '确认', '对', '是的', '是', '好的', '好', '嗯', '行', '可以', 'yes', 'ok', 'okay']
-const NO_WORDS  = ['取消', '不对', '不是', '算了', '不要', '不行', '别', 'no', 'cancel']
+const LONGEST = 20_000        // 浏览器自带的识别: 一直在说, 最多听这么久 (毫秒)
+const DEAF = 1500             // 麦克风开了这么久还是一点声音都没有 (连底噪都没有), 就是没接通
 
-function classifyYesNo(text) {
-  if (!text) return 'unknown'
-  const t = text.toLowerCase().replace(/[，。！？,.\s]/g, '')
-  for (const w of YES_WORDS) if (t.includes(w.toLowerCase())) return 'yes'
-  for (const w of NO_WORDS)  if (t.includes(w.toLowerCase())) return 'no'
-  return 'unknown'
-}
+// "不" 单独就算否定, 只有 "不错" 例外。先判否定: "不对"、"不行"、"不可以" 里都含着肯定的字。
+const NO = /取消|算了|别|不(?!错)|no|cancel/
+const YES = /确定|确认|对|是|好|嗯|行|可以|没错|不错|yes|ok/
 
 // Classify into yes / no / wake / unknown — used during confirm dialogs so the user
 // can also start a new command by uttering the wake word again.
 function classifyAnswer(text, wakeWords = []) {
   if (!text) return 'unknown'
   const t = text.toLowerCase().replace(/[，。！？,.\s]/g, '')
-  for (const w of (wakeWords || [])) {
-    if (w && t.includes(w.toLowerCase())) return 'wake'
-  }
-  for (const w of YES_WORDS) if (t.includes(w.toLowerCase())) return 'yes'
-  for (const w of NO_WORDS)  if (t.includes(w.toLowerCase())) return 'no'
-  return 'unknown'
+  if (wakeWords.some((w) => t.includes(w.toLowerCase()))) return 'wake'
+  return NO.test(t) ? 'no' : YES.test(t) ? 'yes' : 'unknown'
 }
 
-export function useVoice({ wakeWordsRef, useWhisperRef, lang = 'zh-CN' } = {}) {
+export function useVoice({ wakeWords, engine, meter, lang = 'zh-CN' } = {}) {
   const supported = !!SR
   const wakeListening = ref(false)
   const wakeHeard = ref('')
@@ -50,7 +48,7 @@ export function useVoice({ wakeWordsRef, useWhisperRef, lang = 'zh-CN' } = {}) {
   let wakeCallback = null
 
   function getWakeWords() {
-    const v = unref(wakeWordsRef)
+    const v = unref(wakeWords)
     if (Array.isArray(v)) return v.filter(Boolean)
     return []
   }
@@ -119,7 +117,7 @@ export function useVoice({ wakeWordsRef, useWhisperRef, lang = 'zh-CN' } = {}) {
       }
     }
     r.onend = () => {
-      if (stopRequested) return
+      if (stopRequested || wakeRec !== r) return
       // Restart after a short delay to keep listening continuously.
       if (wakeRestartTimer) return
       wakeRestartTimer = setTimeout(() => {
@@ -146,96 +144,114 @@ export function useVoice({ wakeWordsRef, useWhisperRef, lang = 'zh-CN' } = {}) {
 
   // ---- Single-shot capture ----
 
-  function captureUtterance({ timeout = 8000, lang: overrideLang } = {}) {
-    if (unref(useWhisperRef)) return _captureWithMediaRecorder({ timeout })
-    return _captureWithSR({ timeout, lang: overrideLang || lang })
+  let endCapture = null
+  let finishEarly = null
+  function stopCapture() {
+    const end = endCapture
+    endCapture = finishEarly = null
+    end?.()
+  }
+  function finishCapture() {
+    const end = finishEarly
+    finishEarly = null
+    end?.()
+    return !!end
   }
 
-  function _captureWithSR({ timeout, lang }) {
+  function captureUtterance({ timeout = 8000, onText } = {}) {
+    if (unref(engine) === 'browser') return _captureWithSR({ timeout, onText })
+    return _captureFromMic({ timeout, onText, live: unref(engine) === 'local' })
+  }
+
+  // 都用同一份返回: { text, blob, error, cut }。cut: 是人按了"说完了"
+  async function _captureFromMic(want) {
+    let given = false
+    endCapture = () => { given = true }                 // 还在等授权
+    await meter.start()
+    if (given) return { text: '' }
+    if (!meter.active.value) return { text: '', error: meter.error.value || 'audio-capture' }
+    const heard = await _record(want)
+    if (heard.error !== 'deaf') return heard
+    meter.stop()                                        // 唤醒词的识别、别的程序占过之后, 旧的那份流会一直没声音。重开一次
+    endCapture = () => { given = true }
+    await meter.start()
+    return given ? { text: '' } : _record(want)
+  }
+
+  function _record({ timeout, live, onText = () => {}, until }) {
     return new Promise((resolve) => {
-      if (!SR) { resolve({ text: '', error: 'SR 不支持' }); return }
-      const r = new SR()
-      r.lang = lang
-      r.continuous = false
-      r.interimResults = false
-      r.maxAlternatives = 1
-      let done = false
-      const finish = (text, err) => {
-        if (done) return
-        done = true
-        try { r.stop() } catch {}
-        resolve({ text: text || '', error: err || '' })
+      let line = null, said = null, alarm = 0, over = false
+      const finish = (heard) => {
+        if (over) return
+        over = true
+        clearTimeout(alarm)
+        said?.drop()
+        line?.stop()
+        endCapture = finishEarly = null
+        resolve({ text: '', ...heard })
       }
-      r.onresult = (ev) => finish(ev.results[0]?.[0]?.transcript || '')
-      r.onerror = (ev) => finish('', ev.error)
-      r.onend = () => { if (!done) finish('') }
-      try { r.start() } catch (e) { finish('', String(e.message || e)) }
-      setTimeout(() => finish(''), timeout)
+      endCapture = () => finish()
+      finishEarly = () => { if (said) said.enough(); else finish({ cut: true }) }
+      alarm = setTimeout(() => finish({ error: 'deaf' }), DEAF)
+      let sound = false
+      meter.tap((block) => {
+        if (!sound && block.some((v) => v)) { sound = true; clearTimeout(alarm) }
+        said?.push(block)
+      }).then((tapped) => {
+        line = tapped
+        if (over) return line.stop()
+        said = dictate({
+          rate: line.rate, timeout, live, transcribe: api.transcribe, done: finish,
+          onText: (text) => { onText(text); if (until?.(text)) finish({ text }) },
+        })
+      }).catch((e) => finish({ error: String(e.message || e) }))
     })
   }
 
-  async function _captureWithMediaRecorder({ timeout }) {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-      const mr = new MediaRecorder(stream)
-      const chunks = []
-      mr.ondataavailable = (e) => chunks.push(e.data)
-      const stopped = new Promise((resolve) => { mr.onstop = resolve })
-      mr.start()
-      setTimeout(() => mr.state === 'recording' && mr.stop(), timeout)
-      await stopped
-      stream.getTracks().forEach((t) => t.stop())
-      return { blob: new Blob(chunks, { type: mr.mimeType || 'audio/webm' }), text: '' }
-    } catch (e) {
-      return { text: '', error: String(e.message || e) }
-    }
-  }
-
-  async function listenYesNo({ timeout = 6000 } = {}) {
-    const { text, error: err } = await captureUtterance({ timeout })
-    return { result: classifyYesNo(text), text, error: err }
-  }
-
-  async function listenAnswer({ timeout = 3500 } = {}) {
-    // Yes/no/wake is a single short word — keep the SR window tight so the UI feels
-    // snappy. Also: stop on the first interim result so we don't wait for the full
-    // window when the user already said "确定".
-    const { text, error: err } = await _captureShortSR({ timeout })
-    return { result: classifyAnswer(text, getWakeWords()), text, error: err }
-  }
-
-  // Variant of _captureWithSR tuned for confirmations: bails as soon as we see ANY
-  // interim transcript that matches yes/no/wake, instead of waiting for the SR engine
-  // to declare a "final" result (which on iPad can lag 1-2 seconds after speech ends).
-  function _captureShortSR({ timeout }) {
+  function _captureWithSR({ timeout, onText = () => {}, until }) {
     return new Promise((resolve) => {
-      if (!SR) { resolve({ text: '', error: 'SR 不支持' }); return }
+      if (!SR) { resolve({ text: '', error: 'unsupported' }); return }
       const r = new SR()
       r.lang = lang
       r.continuous = false
       r.interimResults = true
       r.maxAlternatives = 1
-      let done = false
-      const finish = (text, err) => {
-        if (done) return
-        done = true
+      let text = '', cut = false, timer = 0, over = false
+      const finish = (error) => {
+        if (over) return
+        over = true
+        clearTimeout(timer)
+        endCapture = finishEarly = null
         try { r.stop() } catch {}
         try { r.abort?.() } catch {}
-        resolve({ text: text || '', error: err || '' })
+        resolve({ text, error: text ? '' : error || '', cut })
       }
+      // 已经听到的会从 onresult 出来, 没有就直接 onend
+      const wrapUp = () => { clearTimeout(timer); timer = setTimeout(finish, 1500); try { r.stop() } catch {} }
+      endCapture = () => { text = ''; finish() }
+      finishEarly = () => { cut = true; wrapUp() }
       r.onresult = (ev) => {
-        let combined = ''
-        for (let i = 0; i < ev.results.length; i++) combined += ev.results[i][0]?.transcript || ''
-        if (!combined) return
-        // Early-exit on a definitive classification — avoids waiting for "final".
-        const cls = classifyAnswer(combined, getWakeWords())
-        if (cls !== 'unknown' || ev.results[ev.results.length - 1].isFinal) finish(combined)
+        const parts = Array.from(ev.results)
+        text = parts.map((p) => p[0]?.transcript || '').join('')
+        if (!text) return
+        if (until?.(text) || parts[parts.length - 1].isFinal) return finish()
+        onText(text)
+        clearTimeout(timer)                             // 字幕不动了就是说完了。等它自己宣布, iPad 上要多等一两秒
+        timer = setTimeout(wrapUp, dangling(text) ? 2000 : 1200)
       }
-      r.onerror = (ev) => finish('', ev.error)
-      r.onend = () => { if (!done) finish('') }
-      try { r.start() } catch (e) { finish('', String(e.message || e)) }
-      setTimeout(() => finish(''), timeout)
+      r.onerror = (ev) => finish(ev.error)
+      r.onend = () => finish()
+      r.onspeechstart = () => { clearTimeout(timer); timer = setTimeout(wrapUp, LONGEST) }
+      timer = setTimeout(wrapUp, timeout)
+      try { r.start() } catch (e) { finish(String(e.message || e)) }
     })
+  }
+
+  // 只等一两个字, 听到就收, 不等它说完。Whisper 一句要好几秒, 等不起, 用浏览器自带的听。
+  async function listenAnswer({ timeout = 3500 } = {}) {
+    const want = { timeout, until: (text) => classifyAnswer(text, getWakeWords()) !== 'unknown' }
+    const { text, error: err } = await (unref(engine) === 'local' ? _captureFromMic({ ...want, live: true }) : _captureWithSR(want))
+    return { result: classifyAnswer(text, getWakeWords()), text, error: err }
   }
 
   // ---- TTS ----
@@ -290,7 +306,7 @@ export function useVoice({ wakeWordsRef, useWhisperRef, lang = 'zh-CN' } = {}) {
     try { window.speechSynthesis?.cancel() } catch {}
   }
 
-  onBeforeUnmount(() => { stopWakeListening(); cancelSpeak() })
+  onBeforeUnmount(() => { stopWakeListening(); stopCapture(); cancelSpeak() })
 
   return {
     supported,
@@ -300,10 +316,9 @@ export function useVoice({ wakeWordsRef, useWhisperRef, lang = 'zh-CN' } = {}) {
     startWakeListening,
     stopWakeListening,
     captureUtterance,
-    listenYesNo,
     listenAnswer,
-    classifyYesNo,
-    classifyAnswer,
+    finishCapture,
+    stopCapture,
     speak,
     setTtsConfig,
     cancelSpeak,

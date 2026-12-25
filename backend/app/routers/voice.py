@@ -1,8 +1,6 @@
 import logging
-import time
 
-import httpx
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from ..config import store
@@ -26,39 +24,29 @@ async def voice_intent(payload: VoiceQuery, db: Session = Depends(get_db)):
     # Confirmation flow: client echoes pending_action with confirmed=true.
     ctx = payload.context or {}
     if ctx.get("confirmed") and ctx.get("pending_action"):
-        pa = ctx["pending_action"]
-        parsed = {
-            "intent": pa.get("intent", "unknown"),
-            "item_id": pa.get("item_id"),
-            "location_id": pa.get("location_id"),
-            "quantity": int(pa.get("quantity") or 1),
-            "confidence": 1.0,
-            "speech": "",
-            "candidates": [],
-            "operations": pa.get("operations") or [],
-        }
-        return execute_intent(db, text, parsed, cfg)
+        return execute_intent(db, text, {**ctx["pending_action"], "confidence": 1.0, "speech": ""}, cfg)
 
-    # plan_only: 只出"待确认方案", 一个字都不落库。网页端在
-    # voice.confirm_before_apply 打开时传 true; 没传就沿用老的"直接执行"行为
-    # (群机器人没有界面可点, 永远走老路)。客户端显式传 false 可以强制关掉。
-    plan_only = ctx.get("plan_only")
-    if plan_only is None:
-        plan_only = False
-    plan_only = bool(plan_only) and cfg.voice.confirm_before_apply
+    # plan_only: 改数据的一律只出"待确认方案", 一个字都不落库。网页端总是传 true,
+    # voice.confirm_before_apply 关着就不理它: 说得清楚的直接做, 说不清楚的仍然回方案。
+    plan_only = bool(ctx.get("plan_only")) and cfg.voice.confirm_before_apply
 
-    log.info("intent.parse text=%r plan_only=%s", text, plan_only)
+    # 人看过本地的答案, 点了"让 AI 再想想"
+    more = {"force_ai": True} if ctx.get("force_ai") else {}
+
+    log.info("intent.parse text=%r plan_only=%s %s", text, plan_only, more)
     try:
-        out = await parse_intent(text, db, cfg)
+        out = await parse_intent(text, db, cfg, **more)
     except LLMError as exc:
         app_log.error("LLM error for %r: %s", text, exc)
-        raise HTTPException(502, f"LLM error: {exc}")
+        raise HTTPException(502, f"模型{exc.why}。" + (
+            "过会儿再试, 或者去「设置」检查 AI 模型" if more else
+            "这句话要靠它才能听懂。简单点说不用模型也行, 比如「剪刀在哪」「拿了两节电池」"))
 
     parsed = out["parsed"]
     log.debug("intent.parsed %s", parsed)
     result = execute_intent(db, text, parsed, cfg, plan_only=plan_only)
-    app_log.info("intent.done text=%r intent=%s stage=%s conf=%.2f executed=%s tx=%s ops=%d",
-                 text, result.get("intent"), result.get("stage"),
+    app_log.info("intent.done text=%r by=%s intent=%s stage=%s conf=%.2f executed=%s tx=%s ops=%d",
+                 text, result.get("source"), result.get("intent"), result.get("stage"),
                  result.get("confidence", 0), result.get("executed"),
                  result.get("transaction_id"), len(result.get("operations") or []))
     return result
@@ -84,36 +72,3 @@ def voice_apply(payload: IntentApply, db: Session = Depends(get_db)):
     app_log.info("intent.apply plan=%s ops=%d executed=%s",
                  payload.plan_id, len(decisions), result.get("executed"))
     return result
-
-
-@router.post("/transcribe")
-async def transcribe(audio: UploadFile = File(...)):
-    """Proxy audio to the configured Whisper service. The browser may also do STT itself
-    via Web Speech API and skip this endpoint."""
-    cfg = store.get()
-    if not cfg.voice.whisper_enabled:
-        raise HTTPException(400, "Whisper service is disabled in settings")
-    contents = await audio.read()
-    if not contents:
-        raise HTTPException(400, "empty audio")
-    url = cfg.voice.whisper_url.rstrip("/") + "/asr"
-    log.info("whisper.transcribe bytes=%d → %s", len(contents), url)
-    started = time.time()
-    try:
-        async with httpx.AsyncClient(timeout=120) as client:
-            resp = await client.post(
-                url,
-                params={"task": "transcribe", "language": "zh", "output": "json"},
-                files={"audio_file": (audio.filename or "rec.wav", contents, audio.content_type or "audio/wav")},
-            )
-    except httpx.HTTPError as exc:
-        log.error("whisper request failed: %s", exc)
-        raise HTTPException(502, f"Whisper request failed: {exc}")
-    elapsed_ms = (time.time() - started) * 1000
-    if resp.status_code >= 400:
-        log.error("whisper HTTP %d %.0fms: %s", resp.status_code, elapsed_ms, resp.text[:200])
-        raise HTTPException(502, f"Whisper HTTP {resp.status_code}: {resp.text[:200]}")
-    data = resp.json()
-    text = (data.get("text", "") or "").strip()
-    log.info("whisper ok %.0fms text=%r", elapsed_ms, text[:80])
-    return {"text": text, "raw": data}

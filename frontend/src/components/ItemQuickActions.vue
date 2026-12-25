@@ -1,179 +1,103 @@
 <script setup>
-import { ref, computed } from 'vue'
+// 一件物品的常用操作: 取出、放入直接点, 其余收进"更多"。不经过语音和大模型, 点完立刻生效。
+import { computed, ref } from 'vue'
 import { api } from '../api'
-import { useActionLabels } from '../composables/useActionLabels'
+import { actionLabel } from '../composables/actions'
+import { useInventoryStore } from '../composables/useInventoryStore'
+import { fail, notify } from '../composables/useToast'
+import Icon from './Icon.vue'
+import MoreMenu from './MoreMenu.vue'
 
-const { showLabels, toggleLabels } = useActionLabels()
-
-// 识别结果 / 流水条目上的快捷操作。绕过语音与 LLM, 直接打 REST,
-// 省掉"想取一件东西还得重新说一遍"的整轮 SR → 确认 → 意图解析。
 const props = defineProps({
   itemId: { type: Number, required: true },
   locations: { type: Array, default: () => [] },
-  // 窄卡片(1/3 宽)里按钮排不进内容行, compact 时自己占一行。
-  compact: { type: Boolean, default: false },
 })
 const emit = defineEmits(['done'])
+const { items, invalidate } = useInventoryStore()
 
-const open = ref('')          // '' | 'take' | 'put' | 'move'
-const snapshot = ref(null)    // GET /api/items/{id} 结果
-const loadErr = ref('')
+const panel = ref('')        // '' | 'take' | 'put' | 'move'
+const item = ref(null)
 const qty = ref(1)
-const targetLocId = ref(null)
 const busy = ref(false)
-const err = ref('')
+const none = computed(() => items.value.find((i) => i.id === props.itemId)?.quantity === 0)
 
-const quantity = computed(() => snapshot.value?.quantity ?? 0)
-
-// 按需拉快照, 不在 mounted 拉: 一屏十几个条目会打出十几个请求。
-// 必须拉而不是复用 VoicePanel 的 sceneItems —— 后者排除了 quantity=0 的物品,
-// 且候选项数据里只有 location_path 没有 location_id, 换位置回填不了默认值。
-async function ensureSnapshot() {
-  if (snapshot.value || loadErr.value) return
-  try {
-    snapshot.value = await api.getItem(props.itemId)
-    targetLocId.value = snapshot.value.location_id ?? null
-  } catch (e) {
-    const msg = String(e.message || e)
-    loadErr.value = msg.includes('404') ? '该物品已删除' : '读取物品失败: ' + msg
-  }
-}
-
-async function toggle(panel) {
-  err.value = ''
-  if (open.value === panel) { open.value = ''; return }
-  await ensureSnapshot()
-  if (loadErr.value) { open.value = ''; return }
-  qty.value = 1
-  targetLocId.value = snapshot.value?.location_id ?? null
-  open.value = panel
-}
-
-function bump(d) {
-  // 取出不能超过库存; 补库存无上限。
-  const max = open.value === 'take' ? Math.max(1, quantity.value) : 9999
-  qty.value = Math.min(max, Math.max(1, qty.value + d))
-}
-
-async function run(fn) {
+// 点了才取最新的一份: 手上的数量可能已经被飞书、钉钉那边改过。
+async function start(kind) {
   if (busy.value) return
   busy.value = true
-  err.value = ''
+  try { item.value = await api.getItem(props.itemId) }
+  catch (e) { return fail('读取物品失败', e) }
+  finally { busy.value = false }
+  const { name, quantity } = item.value
+  if (kind === 'delete') return confirm(`删除「${name}」？这件物品和它的取放记录都会消失。`) && change(() => api.deleteItem(props.itemId), `已删除「${name}」`)
+  if ((kind === 'take' || kind === 'used') && !quantity) return notify(`「${name}」已经没有库存了`)
+  if (kind === 'used') return record('consume', quantity)
+  // 只有一件时没什么可问的, 直接记; 多件才问数量
+  if (kind === 'take' && quantity === 1) return record('take_out', 1)
+  if (kind === 'put' && !quantity) return record('put_in', 1)
+  qty.value = 1
+  panel.value = kind
+}
+
+async function change(work, text, back) {
+  busy.value = true
   try {
-    await fn()
-    open.value = ''
-    snapshot.value = null   // 强制下次重新取, 避免用过期数量
+    const done = await work()
+    panel.value = ''
+    notify(text, back && { action: { label: '撤销', run: () => revert(() => back(done)) } })
+    invalidate()
     emit('done')
-  } catch (e) {
-    err.value = String(e.message || e)   // 不吞异常, 面板保持展开让用户重试
-  } finally {
-    busy.value = false
-  }
+  } catch (e) { fail('没记上', e) } finally { busy.value = false }
+}
+// 点"撤销"时这一行可能早就不在页面上了, 所以只刷新共享数据, 不靠事件。
+async function revert(work) {
+  try { await work(); notify('已撤销') } catch (e) { fail('撤销失败', e) }
+  invalidate()
 }
 
-function confirmTake() {
-  return run(() => api.recordTx(props.itemId, {
-    item_id: props.itemId, action: 'take_out', quantity: qty.value,
-    location_id: snapshot.value?.location_id ?? null,
-  }))
+const record = (action, quantity) => change(
+  () => api.recordTx(props.itemId, { item_id: props.itemId, action, quantity }),
+  `${actionLabel(action)}「${item.value.name}」${quantity} 件`,
+  (tx) => api.undoTx(tx.id),
+)
+// 换位置不记取放流水(流水只管数量), 由后端写进改动记录。
+function move(id) {
+  const from = item.value.location_id ?? null
+  if (id === from) { panel.value = ''; return }
+  const to = props.locations.find((l) => l.id === id)?.full_path || '未指定位置'
+  change(() => api.updateItem(props.itemId, { location_id: id }), `「${item.value.name}」移到了 ${to}`, () => api.updateItem(props.itemId, { location_id: from }))
 }
-
-function confirmPut() {
-  return run(() => api.recordTx(props.itemId, {
-    item_id: props.itemId, action: 'put_in', quantity: qty.value,
-    location_id: snapshot.value?.location_id ?? null,
-  }))
-}
-
-// 换位置不记流水: transaction 没有 move 动作, 而 put_in 带 location_id 虽能改位置
-// 却会同时把数量加上去, 语义不对。走 PATCH, 由 update_item 写审计日志。
-function confirmMove() {
-  return run(() => api.updateItem(props.itemId, { location_id: targetLocId.value || null }))
-}
-
-// 清零只能用 adjust: 后端动作分支只有 take_out / put_in / adjust,
-// consume 只写流水不改数量(它是用来销掉"待归位"欠账的, 取出时已经扣过数了)。
-async function markUsedUp() {
-  err.value = ''
-  await ensureSnapshot()
-  if (loadErr.value || !snapshot.value) return
-  if (quantity.value <= 0) { err.value = '数量已经是 0'; return }
-  if (!confirm(`确认「${snapshot.value.name}」用完了?数量清零后进入待补充列表,以后还能补货复活。`)) return
-  run(() => api.recordTx(props.itemId, {
-    item_id: props.itemId, action: 'adjust', quantity: 0, note: '用完清零',
-  }))
-}
-
-async function removeItem() {
-  err.value = ''
-  await ensureSnapshot()
-  if (loadErr.value || !snapshot.value) return
-  if (!confirm(`确认永久删除「${snapshot.value.name}」?物品记录会消失,审计日志保留。`)) return
-  run(() => api.deleteItem(props.itemId))
-}
-
-// 数据驱动而不是写五遍 <button>: 图标和文字标签绑在一起, 不会改了一个忘了另一个。
-const ACTIONS = [
-  { key: 'take', icon: '−', label: '取出', run: () => toggle('take') },
-  { key: 'put', icon: '⇪', label: '补库存', run: () => toggle('put') },
-  { key: 'move', icon: '⇄', label: '换位置', run: () => toggle('move') },
-  { key: 'used', icon: '⊗', label: '用完了', run: markUsedUp },
-  { key: 'del', icon: '🗑', label: '删除', danger: true, run: removeItem },
-]
+const step = (d) => { qty.value = Math.max(1, Math.min(panel.value === 'take' ? item.value.quantity : 9999, qty.value + d)) }
 </script>
 
 <template>
-  <div :class="compact ? 'mt-1' : ''">
-    <!-- 全部 @click.stop: 推荐用品那一处的父行有 @click, 不拦会触发一轮 LLM 意图重放 -->
-    <div class="flex items-center gap-1 flex-wrap">
-      <button v-for="a in ACTIONS" :key="a.key"
-              :class="['btn btn-touch text-xs', a.danger ? 'btn-danger' : 'btn-secondary']"
-              :disabled="busy" :aria-label="a.label" :title="a.label"
-              @click.stop="a.run()">
-        <span aria-hidden="true">{{ a.icon }}</span>
-        <span v-if="showLabels">{{ a.label }}</span>
-      </button>
-      <!-- iPad 上 title 永远不显示, 所以给一个能点的开关让文字常驻。
-           偏好存 localStorage 并跨所有条目共享 —— 一屏十几条不可能逐个切。 -->
-      <!-- 按下态用现有按钮词汇表达(ghost → secondary), 而不是给图标附加勾号 -->
-      <button :class="['btn btn-touch text-xs', showLabels ? 'btn-secondary' : 'btn-ghost']"
-              :aria-label="showLabels ? '隐藏按钮文字说明' : '显示按钮文字说明'"
-              :aria-pressed="showLabels"
-              :title="showLabels ? '隐藏按钮文字说明' : '显示按钮文字说明'"
-              @click.stop="toggleLabels">
-        <span aria-hidden="true">ⓘ</span>
-      </button>
-    </div>
+  <!-- 外层的行多半也能点, 别让点按钮变成点那一行 -->
+  <div class="flex flex-wrap items-center gap-1.5" @click.stop>
+    <template v-if="!panel">
+      <button type="button" class="btn btn-secondary" :disabled="busy || none" @click="start('take')"><Icon name="take" />取出</button>
+      <button type="button" class="btn btn-secondary" :disabled="busy" @click="start('put')"><Icon name="put" />放入</button>
+      <MoreMenu label="换位置、用完、删除">
+        <button type="button" @click="start('move')"><Icon name="swap" />换个位置</button>
+        <button type="button" :disabled="none" @click="start('used')"><Icon name="empty" />用完了</button>
+        <button type="button" class="!text-red-700" @click="start('delete')"><Icon name="trash" />删除</button>
+      </MoreMenu>
+    </template>
 
-    <div v-if="loadErr" class="mt-1 text-xs text-rose-600">{{ loadErr }}</div>
-    <div v-else-if="err" class="mt-1 text-xs text-rose-600">{{ err }}</div>
-
-    <div v-if="open === 'take' || open === 'put'"
-         class="mt-1 flex items-center gap-2 bg-slate-50 rounded-lg p-2 flex-wrap" @click.stop>
-      <span class="text-xs text-slate-500">{{ open === 'take' ? '取出' : '补库存' }}</span>
-      <button class="btn btn-secondary btn-touch text-xs" :disabled="busy"
-              aria-label="减少数量" @click="bump(-1)">−</button>
-      <span class="font-mono w-8 text-center" aria-live="polite">{{ qty }}</span>
-      <button class="btn btn-secondary btn-touch text-xs" :disabled="busy"
-              aria-label="增加数量" @click="bump(1)">+</button>
-      <span v-if="open === 'take'" class="text-xs"
-            :class="quantity > 0 ? 'text-slate-400' : 'text-rose-600'">库存 {{ quantity }}</span>
-      <span class="flex-1"></span>
-      <button class="btn btn-secondary btn-touch text-xs" :disabled="busy" @click="open = ''">取消</button>
-      <button class="btn btn-primary btn-touch text-xs"
-              :disabled="busy || (open === 'take' && quantity <= 0)"
-              @click="open === 'take' ? confirmTake() : confirmPut()">确认</button>
-    </div>
-
-    <div v-if="open === 'move'"
-         class="mt-1 flex items-center gap-2 bg-slate-50 rounded-lg p-2 flex-wrap" @click.stop>
-      <span class="text-xs text-slate-500">移到</span>
-      <select v-model="targetLocId" class="input text-xs flex-1 min-w-[140px]" :disabled="busy">
-        <option :value="null">—</option>
+    <template v-else-if="panel === 'move'">
+      <select class="input flex-1 min-w-[180px]" :disabled="busy" :value="item.location_id ?? ''" aria-label="移到哪里"
+              @change="move($event.target.value ? +$event.target.value : null)">
+        <option value="">未指定位置</option>
         <option v-for="l in locations" :key="l.id" :value="l.id">{{ l.full_path }}</option>
       </select>
-      <button class="btn btn-secondary text-xs" :disabled="busy" @click="open = ''">取消</button>
-      <button class="btn btn-primary text-xs" :disabled="busy" @click="confirmMove">确认</button>
-    </div>
+      <button type="button" class="btn btn-ghost" @click="panel = ''">取消</button>
+    </template>
+
+    <template v-else>
+      <button type="button" class="btn btn-secondary btn-icon" :disabled="busy || qty <= 1" aria-label="减一件" @click="step(-1)"><Icon name="minus" /></button>
+      <span class="w-8 text-center text-base font-medium tabular-nums" aria-live="polite">{{ qty }}</span>
+      <button type="button" class="btn btn-secondary btn-icon" :disabled="busy || (panel === 'take' && qty >= item.quantity)" aria-label="加一件" @click="step(1)"><Icon name="plus" /></button>
+      <button type="button" class="btn btn-primary" :disabled="busy" @click="record(panel === 'take' ? 'take_out' : 'put_in', qty)">{{ panel === 'take' ? '取出' : '放入' }} {{ qty }} 件</button>
+      <button type="button" class="btn btn-ghost" @click="panel = ''">取消</button>
+    </template>
   </div>
 </template>

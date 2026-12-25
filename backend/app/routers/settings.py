@@ -13,6 +13,12 @@ def _redact(cfg: AppConfig) -> dict:
     return secrets.redact(cfg.model_dump())
 
 
+def _clean_phrases(phrases: list[str]) -> list[str]:
+    """去掉空的和重复的, 顺序照旧。界面上是一行一句, 最多留 30 句、每句 60 字。"""
+    seen = dict.fromkeys(" ".join(p.split())[:60] for p in phrases)
+    return [p for p in seen if p][:30]
+
+
 @router.get("")
 def get_settings():
     return _redact(store.get())
@@ -20,30 +26,24 @@ def get_settings():
 
 @router.patch("")
 def update_settings(patch: ConfigPatch):
-    body: dict = {}
-    if patch.llm is not None:
-        body["llm"] = {k: v for k, v in patch.llm.model_dump(exclude_unset=True).items()}
-    if patch.voice is not None:
-        body["voice"] = {k: v for k, v in patch.voice.model_dump(exclude_unset=True).items()}
-    if patch.dingtalk is not None:
-        body["dingtalk"] = {k: v for k, v in patch.dingtalk.model_dump(exclude_unset=True).items()}
-    if patch.telegram is not None:
-        body["telegram"] = {k: v for k, v in patch.telegram.model_dump(exclude_unset=True).items()}
-    if patch.feishu is not None:
-        body["feishu"] = {k: v for k, v in patch.feishu.model_dump(exclude_unset=True).items()}
+    # 只收这次真的改了的键; WebDAV 不在这里改 (见 routers/backup.py)。
+    body = patch.model_dump(exclude_unset=True, exclude_none=True)
+    if "phrases" in body.get("voice", {}):
+        body["voice"]["phrases"] = _clean_phrases(body["voice"]["phrases"])
     store.update(body)
-    # The Telegram poller subscribes to config changes — restart it so the new
-    # token / enabled flag take effect immediately (no service restart needed).
-    try:
-        from ..services import telegram as _tg
-        _tg.reload()
-    except Exception:
-        pass
-    try:
-        from ..services import feishu as _fs
-        _fs.reload()
-    except Exception:
-        pass
+    # 机器人是长连接, 只有动了它自己的设置才重连: 改一句"可以这样说"不该让飞书掉一次线。
+    if "telegram" in body:
+        try:
+            from ..services import telegram as _tg
+            _tg.reload()
+        except Exception:
+            pass
+    if "feishu" in body:
+        try:
+            from ..services import feishu as _fs
+            _fs.reload()
+        except Exception:
+            pass
     return _redact(store.get())
 
 

@@ -18,11 +18,11 @@ def format_plan(plan: dict[str, Any], reason: str) -> str:
     ops = plan.get("operations") or []
     # 只读的 find 已经算出答案了 (op["speech"], 见 intent.py::_do_find), 它不需要
     # 确认 —— 先把答案给出来。否则"苹果在哪, 把螺丝刀删了"这种一句话里的查询
-    # 结果会被整个丢掉: 渲染成一行没用的"查找 苹果 ×1", 确认后 _decisions_from_plan
-    # 又把 find 跳过, 答案就再也没了。
-    answers = [o["speech"] for o in ops
-               if o.get("intent") == "find" and o.get("speech")]
-    todo = [o for o in ops if o.get("intent") != "find"]
+    # 结果会被整个丢掉: 渲染成一行没用的"查找 苹果 ×1", 确认后 decisions_from_plan
+    # 又把 find 跳过, 答案就再也没了。"本来就在那儿, 没有要改的"也是答案。
+    told = [o for o in ops if not o.get("pending", o.get("intent") != "find")]
+    answers = [o["speech"] for o in told if o.get("speech")]
+    todo = [o for o in ops if o not in told]
     lines: list[str] = []
     if answers:
         lines.extend(answers)
@@ -32,15 +32,16 @@ def format_plan(plan: dict[str, Any], reason: str) -> str:
         verb = _VERB.get(op.get("intent"), op.get("intent") or "操作")
         name = op.get("item_name") or "?"
         qty = op.get("quantity") or 1
-        seg = f"{i}. {verb} {name} ×{qty}"
-        loc = op.get("location_path") or op.get("location_name")
+        seg = f"{i}. 挪动 {name}" if op.get("keep_quantity") else f"{i}. {verb} {name} ×{qty}"
         if op.get("location_options"):
             names = "/".join(o.get("name", "?") for o in op["location_options"][:3])
             seg += f" → 位置不明确 ({names})"
-        elif loc:
-            seg += f" → {loc}"
+        elif op.get("location_path"):
+            seg += f" → {op['location_path']}"
+        elif op.get("location_name") and op.get("intent") in ("put_in", "create_item"):
+            seg += f" → 没登记过「{op['location_name']}」, " + ("位置不变" if op.get("keep_quantity") else "先不记位置")
         if op.get("selected") == "skip":
-            # selected=="skip" 意味着这条什么都不会发生 (没识别出物品名,
+            # selected=="skip" 意味着这条什么都不会发生 (没听出是哪件东西,
             # 或库里没有又不能新建)。渲染得和可执行条目一样, 用户会以为
             # 确认下去它也会被执行。
             seg += " — 这条会跳过, 不会真的执行"
@@ -56,6 +57,9 @@ def format_plan(plan: dict[str, Any], reason: str) -> str:
                 seg += f" → 实际会改: {cand.get('item_name')} ({cand_loc})"
             if op.get("reason"):
                 seg += f" ({op['reason']})"
+        elif op.get("selected") == "new" and op.get("intent") == "put_in":
+            near = "、".join(c["item_name"] for c in (op.get("candidates") or [])[:3])
+            seg += " — 库里没有, 会新建" + (f" (名字相近的有 {near})" if near else "")
         lines.append(seg)
     lines.append("回复 确认 执行, 回复 取消 放弃。5 分钟内有效。")
     return "\n".join(lines)
@@ -112,15 +116,20 @@ def format_result(result: dict[str, Any]) -> str:
         for r in recs:
             c = cm.get(r["item_id"]) or {}
             name = c.get("item_name", f"#{r['item_id']}")
-            purpose = r.get("purpose") or ""
+            purpose = f" — {r['purpose']}" if r.get("purpose") else ""
             loc = c.get("location_path") or "未指定位置"
-            lines.append(f"· {name} — {purpose} ({loc})")
+            lines.append(f"· {name}{purpose} ({loc})")
     elif cands:
         lines.append("")
         lines.append("位置:")
-        for c in cands[:10]:
+        # 问"药箱里有什么"就是要看全; 其余情况是候选, 列太多反而找不到。
+        for c in cands if result.get("intent") == "list" else cands[:10]:
             lines.append(f"· {c.get('item_name') or '?'} — "
                          f"{c.get('location_path') or '未指定位置'}")
+    missing = result.get("missing") or []
+    if missing:
+        lines.append("")
+        lines.append(f"没找到: {'、'.join(m['name'] for m in missing)}")
     if result.get("executed"):
         lines.append("")
         lines.append("✅ 已记录")

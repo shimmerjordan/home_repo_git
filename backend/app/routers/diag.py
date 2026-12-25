@@ -11,6 +11,7 @@ from .. import models
 from ..config import store
 from ..database import get_db
 from ..services.logbuffer import app_log, get_buffer
+from .stt import stt_status
 
 router = APIRouter(prefix="/api", tags=["diag"])
 
@@ -63,6 +64,7 @@ def diagnostics(db: Session = Depends(get_db)):
             "confidence_threshold": cfg.voice.confidence_threshold,
             "whisper_enabled": cfg.voice.whisper_enabled,
             "whisper_url": cfg.voice.whisper_url,
+            "stt": stt_status(),
         },
     }
     # 飞书 Stream Mode 长连接健康度 (connected / uptime / 退避 / 被抑制的刷屏日志)。

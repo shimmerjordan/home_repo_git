@@ -110,23 +110,35 @@ class ApplySkipLocationAmbiguityTest(unittest.TestCase):
             self.assertIn("path", o)
 
 
-class ExecuteBatchLocationAmbiguityTest(unittest.TestCase):
-    def test_execute_batch_fills_location_options(self):
-        """T4 修复 2: _execute_batch 的歧义分支以前只设 pending/matched_by/speech,
-        location_options 停在初始化的 [] —— 和 plan_operations/apply_operations 不对称。"""
+class SeveralOperationsLocationAmbiguityTest(unittest.TestCase):
+    def _run(self, first):
         db = make_session()
         by_path, items = seed(db)
         db.add(models.Location(name="书桌10", kind="box",
                                parent_id=by_path["我家/书房"].id))
         db.flush()
         ops = [
-            {"intent": "take_out", "item_name": "卷尺", "location_name": "书桌",
+            {"intent": first, "item_name": "卷尺", "location_name": "书桌",
              "quantity": 1, "item_id": None, "location_id": None, "force_new": False},
             {"intent": "take_out", "item_name": "螺丝", "quantity": 1,
              "item_id": None, "location_id": None, "force_new": False},
         ]
-        base = {"operations": [], "speech": "", "confidence": 1.0}
-        r = I._execute_batch(db, ops, AppConfig(), base)
+        r = I.execute_intent(db, "卷尺和书桌还有螺丝", {
+            "intent": first, "confidence": 1.0, "speech": "", "operations": ops}, AppConfig())
+        db.refresh(item_by(items, "螺丝"))
+        return r, item_by(items, "螺丝").quantity
+
+    def test_take_out_does_not_care_which_desk(self):
+        """拿出来不用弄清是哪张书桌, 卷尺只有一把。"""
+        r, screws = self._run("take_out")
+        self.assertTrue(r["executed"])
+        self.assertEqual(screws, 29)
+
+    def test_nothing_is_done_when_one_place_is_unclear(self):
+        """一句两件, 其中一件的位置不明确: 整句回方案, 另一件也先不动。"""
+        r, screws = self._run("put_in")
+        self.assertFalse(r["executed"])
+        self.assertEqual(screws, 30, "不能做一半留一半")
         op = r["operations"][0]
         self.assertTrue(op["pending"])
         self.assertEqual(len(op["location_options"]), 2)

@@ -108,6 +108,7 @@ class RestoreBody(BaseModel):
     name: str
     targets: list[str] | None = None
     passphrase: str = ""
+    dry_run: bool = False       # 只看备份里有什么
 
 
 @router.post("/restore")
@@ -115,7 +116,7 @@ def restore_from_remote(body: RestoreBody):
     """从 WebDAV 上已有的备份点恢复。"""
     try:
         data = backup.download_backup(body.name)
-        return backup.restore(data, passphrase=body.passphrase, targets=body.targets)
+        return backup.restore(data, passphrase=body.passphrase, targets=body.targets, dry_run=body.dry_run)
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(400, str(exc))
     except Exception as exc:
@@ -123,16 +124,16 @@ def restore_from_remote(body: RestoreBody):
 
 
 @router.post("/restore-upload")
-async def restore_from_upload(
+def restore_from_upload(
     file: UploadFile = File(...),
     passphrase: str = Form(""),
     targets: str = Form(""),
+    dry_run: bool = Form(False),
 ):
     """从用户上传的备份包恢复 (无需 WebDAV)。targets 为逗号分隔字符串。"""
-    raw = await file.read()
     tgt = [t.strip() for t in targets.split(",") if t.strip()] or None
     try:
-        return backup.restore(raw, passphrase=passphrase, targets=tgt)
+        return backup.restore(file.file.read(), passphrase=passphrase, targets=tgt, dry_run=dry_run)
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(400, str(exc))
     except Exception as exc:

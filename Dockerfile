@@ -38,7 +38,22 @@ RUN rm -f /etc/nginx/sites-enabled/default \
     && ln -sf /dev/stdout /var/log/nginx/access.log \
     && ln -sf /dev/stderr /var/log/nginx/error.log
 
+# 语音识别模型 (SenseVoice 2024-07-17 int8, 229 MB)。放在 pip 之前: 以后升依赖、改代码都不用重下。
+# 两个源哪个通就用哪个, 下完核对校验和; 都不行就让构建失败 —— 镜像里悄悄少了模型更难查。
+RUN mkdir -p /opt/stt && cd /opt/stt && ok= \
+    && for site in https://huggingface.co https://hf-mirror.com; do \
+        repo=$site/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main; \
+        curl -fsSL --connect-timeout 10 --speed-limit 100000 --speed-time 20 --retry 2 \
+            -o model.int8.onnx "$repo/model.int8.onnx" -o tokens.txt "$repo/tokens.txt" \
+        && printf '%s  %s\n' \
+            c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51 model.int8.onnx \
+            f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc tokens.txt | sha256sum -c - \
+        && ok=1 && break; \
+    done; [ -n "$ok" ]
+
 COPY backend/requirements.txt ./
+# 国内连官方源常常卡死, 用镜像站: PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple ./start.sh
+ARG PIP_INDEX_URL=https://pypi.org/simple
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend/app ./app

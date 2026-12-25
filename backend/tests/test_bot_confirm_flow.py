@@ -99,6 +99,16 @@ class PlanRiskTest(unittest.TestCase):
         self.assertFalse(high)
         self.assertEqual(why, "")
 
+    def test_unregistered_place_and_new_item_are_high_risk(self):
+        self.assertTrue(risk.plan_risk([self._op(location_name="阳台", location_id=None)])[0])
+        self.assertTrue(risk.plan_risk([self._op(matched_by="created", selected="new")])[0])
+        self.assertFalse(risk.plan_risk([self._op(intent="create_item", matched_by="created", selected="new")])[0],
+                         "说了新增就是要新建, 不用再问")
+
+    def test_nothing_to_do_is_not_a_risk(self):
+        """要删的东西库里没有, 直接说没有就行。"""
+        self.assertFalse(risk.plan_risk([self._op(intent="delete_item", matched_by="none", selected="skip")])[0])
+
     def test_find_only_is_low_risk(self):
         high, _ = risk.plan_risk([self._op(intent="find"), self._op(intent="find"),
                                   self._op(intent="find"), self._op(intent="find")])
@@ -266,6 +276,90 @@ class BotFlowTest(unittest.TestCase):
         # 确认之后必须真的落库, 不能只是把 pending 清掉。
         db.refresh(luosidao)
         self.assertEqual(before_qty - luosidao.quantity, 1)
+
+    def _chat(self, db, text, *ops):
+        import asyncio
+        from app.llm import intent as I
+        from app.services import botflow
+        orig = I.parse_intent
+        I.parse_intent = self._fake_parse([
+            {"item_id": None, "location_id": None, "location_name": None,
+             "quantity": 1, "force_new": False, **o} for o in ops])
+        try:
+            return asyncio.run(botflow.handle_bot_message("tg", "c1", "u1", text, db, self._cfg()))
+        finally:
+            I.parse_intent = orig
+
+    def test_several_with_one_unknown_are_recorded_once(self):
+        """一句两件, 一件库里没有: 问之前什么都不做, 确认后每件只记一次。
+        曾经是先把认得出的那件做了再问, 一回"确认"又做一遍。"""
+        from app import models
+        from _fixtures import item_by, make_session, seed
+        db = make_session(); items = seed(db)[1]
+        asked = self._chat(db, "把螺丝和跑步机放进书房",
+                           {"intent": "put_in", "item_name": "螺丝", "location_name": "工具箱"},
+                           {"intent": "put_in", "item_name": "跑步机", "location_name": "书房"})
+        self.assertIn("库里没有, 会新建", asked)
+        self.assertEqual(db.query(models.Transaction).count(), 0)
+        self._chat(db, "确认", {"intent": "find"})
+        db.expire_all()
+        self.assertEqual(item_by(items, "螺丝").quantity, 31)
+        self.assertEqual(db.query(models.Transaction).count(), 2)
+
+    def test_new_item_with_a_similar_one_says_so(self):
+        """库里只有五号电池, 存 7 号电池: 说清会新建, 把名字相近的列出来, 五号电池一件不动。"""
+        from _fixtures import make_session, seed
+        db = make_session(); items = seed(db)[1]
+        asked = self._chat(db, "把7号电池放进洗漱柜",
+                           {"intent": "put_in", "item_name": "7号电池", "location_name": "洗漱柜"})
+        self.assertIn("会新建 (名字相近的有 电池", asked)
+        done = self._chat(db, "确认", {"intent": "find"})
+        self.assertIn("已新增7号电池×1 到我家 / 卫生间 / 洗漱柜", done)
+        db.expire_all()
+        self.assertEqual([it.quantity for it in items if it.name == "电池"], [8, 4])
+
+    def test_unregistered_place_is_pointed_out(self):
+        from _fixtures import make_session, seed
+        db = make_session(); seed(db)
+        asked = self._chat(db, "把卷尺放到阳台",
+                           {"intent": "put_in", "item_name": "卷尺", "location_name": "阳台"})
+        self.assertIn("挪动 卷尺 → 没登记过「阳台」, 位置不变", asked)
+        self.assertIn("没有登记过「阳台」, 卷尺的位置没改", self._chat(db, "确认", {"intent": "find"}))
+        asked = self._chat(db, "买了两把卷尺放到阳台",
+                           {"intent": "put_in", "item_name": "卷尺", "location_name": "阳台", "quantity": 2})
+        self.assertIn("存入 卷尺 ×2 → 没登记过「阳台」, 先不记位置", asked)
+
+    def test_moving_things_around(self):
+        """说清楚的挪动直接做, 件数不变; 一次好几条先列出来, 写"挪动"不写件数; 本来就在那儿的说一声。"""
+        from _fixtures import item_by, make_session, seed
+        db = make_session(); items = seed(db)[1]
+        done = self._chat(db, "把充电宝放到洗漱柜",
+                          {"intent": "put_in", "item_name": "充电宝", "location_name": "洗漱柜"})
+        self.assertIn("已把充电宝挪到我家 / 卫生间 / 洗漱柜(共1)", done)
+        self.assertIn("已记录", done)
+        there = self._chat(db, "把充电宝放回洗漱柜",
+                           {"intent": "put_in", "item_name": "充电宝", "location_name": "洗漱柜"})
+        self.assertIn("充电宝本来就在我家 / 卫生间 / 洗漱柜, 还是 1 件", there)
+        self.assertNotIn("已记录", there)
+        asked = self._chat(db, "把充电宝 充电器 卷尺 螺丝刀都放到工具箱", *(
+            {"intent": "put_in", "item_name": n, "location_name": "工具箱"} for n in ("充电宝", "充电器", "卷尺", "螺丝刀")))
+        self.assertIn("2. 挪动 充电器 → 我家 / 书房 / 工具箱", asked)
+        self._chat(db, "确认", {"intent": "find"})
+        db.expire_all()
+        self.assertEqual({(it.quantity, it.location.name) for it in items if it.name in ("充电宝", "卷尺", "螺丝刀")},
+                         {(1, "工具箱")})
+        self.assertEqual(item_by(items, "充电器").quantity, 2)
+
+    def test_answers_come_before_what_needs_confirming(self):
+        """几条里有的没得改, 那句先说; 编号只数要做的。"""
+        from _fixtures import make_session, seed
+        db = make_session(); seed(db)
+        asked = self._chat(db, "充电宝放回书桌1, 把卷尺这条记录删掉",
+                           {"intent": "put_in", "item_name": "充电宝", "location_name": "书桌1"},
+                           {"intent": "delete_item", "item_name": "卷尺"})
+        self.assertTrue(asked.startswith("充电宝本来就在我家 / 书房 / 书桌1"), asked)
+        self.assertIn("1. 删除档案 卷尺", asked)
+        self.assertNotIn("2.", asked)
 
     def test_cancel_clears_without_applying(self):
         import asyncio

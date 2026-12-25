@@ -1,19 +1,14 @@
 <script setup>
-const props = defineProps({
-  levels: { type: Array, default: () => [] },
-  active: { type: Boolean, default: false },
-  height: { type: Number, default: 64 },
+// 麦克风音量条。自己去读音量, 一秒几十次的重绘只落在这个小组件里, 不拖着整页一起画。
+defineProps({
+  meter: { type: Object, required: true },       // useAudioMeter() 的返回值
+  height: { type: Number, default: 28 },
 })
 </script>
 
 <template>
-  <div class="flex items-end justify-center gap-[2px] w-full" :style="{ height: height + 'px' }">
-    <div v-if="!levels.length" class="text-xs opacity-60 self-center">未启动音频采集</div>
-    <template v-else>
-      <div v-for="(v, i) in levels" :key="i"
-           class="flex-1 rounded-sm transition-[height] duration-75 ease-out"
-           :class="active ? 'bg-emerald-300' : 'bg-slate-300'"
-           :style="{ height: Math.max(4, v * height) + 'px', opacity: active ? 0.6 + v * 0.4 : 0.4 }"></div>
-    </template>
+  <div class="flex w-full items-center gap-[3px]" :style="{ height: height + 'px' }" aria-hidden="true">
+    <i v-for="(v, i) in meter.levels.value" :key="i" class="h-full flex-1 rounded-sm transition-transform duration-75"
+       :class="meter.active.value ? 'bg-slate-700' : 'bg-slate-300'" :style="{ transform: `scaleY(${Math.max(0.08, v)})` }" />
   </div>
 </template>

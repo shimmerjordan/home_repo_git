@@ -1,233 +1,305 @@
 <script setup>
-import { ref, watch, onMounted, computed } from 'vue'
+// 物品页: 左边挑位置, 右边是那里的东西。点一行改资料, 行尾的 − + 直接记取放。
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { api } from '../api'
-import ItemEditor from './ItemEditor.vue'
-import LocationTree from './LocationTree.vue'
+import { actionLabel } from '../composables/actions'
+import { resolveLayout } from '../composables/autoLayout'
+import { countItems, shortPath } from '../composables/places'
 import { useInventoryStore } from '../composables/useInventoryStore'
+import { useLocationEdits } from '../composables/useLocationEdits'
+import { useNav } from '../composables/useNav'
+import { fail, notify, reason } from '../composables/useToast'
+import EnrichLine from './EnrichLine.vue'
+import EnrichLog from './EnrichLog.vue'
+import Icon from './Icon.vue'
+import ImportSheet from './ImportSheet.vue'
+import ItemEditor from './ItemEditor.vue'
+import LocationForm from './LocationForm.vue'
+import LocationTree from './LocationTree.vue'
+import MoreMenu from './MoreMenu.vue'
+import Sheet from './Sheet.vue'
 
-const props = defineProps({ refreshKey: Number })
-const emit = defineEmits(['changed'])
-
-const items = ref([])
-const locations = ref([])
-const q = ref('')
-const editing = ref(null)
-const showNew = ref(false)
-const selectedLocId = ref(null) // null=all, 0=unassigned, n=location id
-const importMode = ref('upsert')
-const importBusy = ref(false)
-const importMsg = ref('')
-const fileInput = ref(null)
-
+const props = defineProps({ refreshKey: { type: Number, default: 0 } })
 const store = useInventoryStore()
-// force=true: 跳过 store 的 fresh 缓存, 强制真正发请求。本组件自己改完数据后
-// (quickTx/remove/saveItem/onFilePicked) 必须立刻拿到最新数据, 不能等
-// refreshKey 那一轮 —— 那一轮触发在 invalidate() 之后, 时间上晚一步。
-async function load(force = false) {
-  // Items tab is the canonical management view — show depleted (quantity=0)
-  // rows too so users can edit/restore them here. Search and voice paths
-  // exclude depleted by default.
-  if (q.value) {
-    // 搜索分支的 items 本来就是每次都真发请求的服务端搜索, 天然新鲜;
-    // 只有 locations 走 store, 需要把 force 透传下去。
-    const [is_, locs] = await Promise.all([
-      api.listItems({ q: q.value, limit: 1000, include_depleted: true }),
-      store.loadLocations(force),
-    ])
-    items.value = is_
-    locations.value = locs
-  } else {
-    const [locs, all] = await store.loadAll(force)
-    items.value = all
-    locations.value = locs
-  }
-}
+const { nav, go, takeTarget } = useNav()
 
-onMounted(load)
-// 注意: 不能直接把 load 当 watch 回调传 —— Vue 会把 (newRefreshKey, old, onCleanup)
-// 当成实参传给它, newRefreshKey 会被当成 force 参数 (非 0 值全部是 truthy)。
-watch(() => props.refreshKey, () => load())
-let debounce
+const locations = ref([]), items = ref([]), ready = ref(false), failed = ref('')
+let loaded = null
+function load() {
+  loaded = Promise.all([
+    store.loadAll().then(([locs, its]) => { locations.value = locs; items.value = its; ready.value = true }),
+    search(),
+  ]).then(() => { failed.value = '' }).catch((e) => { failed.value = reason(e); if (ready.value) fail('读取失败', e) })
+}
+onActivated(() => { if (failed.value) load() })
+async function reload() { store.invalidate(); await nextTick(); await loaded }
+const edits = useLocationEdits(locations, items, reload)
+const laidOut = computed(() => resolveLayout(locations.value))
+const counts = computed(() => countItems(locations.value, items.value))
+
+// ---- 搜索: 交给服务端, 和语音用同一套匹配 (名称、别名、分类、标签) ----
+const q = ref(''), hits = ref(null)               // null = 没在搜
+let seq = 0, timer = 0
+async function search() {
+  const text = q.value.trim(), mine = ++seq
+  if (!text) { hits.value = null; return }
+  const rows = await api.listItems({ q: text, limit: 1000, include_depleted: true })
+  if (mine === seq) hits.value = rows
+}
 watch(q, () => {
-  clearTimeout(debounce)
-  debounce = setTimeout(load, 250)
+  clearTimeout(timer)
+  if (q.value.trim()) timer = setTimeout(() => search().catch((e) => fail('搜索失败', e)), 250)
+  else search()
 })
 
-// Build the set of descendant location ids for the selected node.
-const descendantIds = computed(() => {
-  if (selectedLocId.value === null || selectedLocId.value === 0) return null
-  const childrenOf = new Map()
-  for (const l of locations.value) {
-    if (!childrenOf.has(l.parent_id)) childrenOf.set(l.parent_id, [])
-    childrenOf.get(l.parent_id).push(l.id)
+load()
+watch(() => props.refreshKey, () => load())
+
+// ---- 看哪个位置 ----
+const picked = ref(null)                          // null = 全部, 0 = 未指定位置
+const choosing = ref(false)                       // 窄屏: 位置树放在面板里
+const loc = computed(() => locations.value.find((l) => l.id === picked.value) || null)
+const title = computed(() => (picked.value === null ? '全部物品' : loc.value?.name || '未指定位置'))
+const trail = computed(() => (loc.value ? loc.value.full_path.split(' / ').slice(0, -1).join(' / ') : ''))
+watch(locations, () => { if (picked.value && !loc.value) picked.value = null })       // 刚被删掉
+function pick(id) { picked.value = id; choosing.value = false; window.scrollTo({ top: 0 }) }
+
+const below = computed(() => {
+  const ids = new Set([picked.value])
+  for (let grew = true; grew;) {
+    grew = false
+    for (const l of locations.value) if (ids.has(l.parent_id) && !ids.has(l.id)) { ids.add(l.id); grew = true }
   }
-  const out = new Set([selectedLocId.value])
-  const stack = [selectedLocId.value]
-  while (stack.length) {
-    const cur = stack.pop()
-    for (const c of childrenOf.get(cur) || []) {
-      if (!out.has(c)) { out.add(c); stack.push(c) }
-    }
-  }
-  return out
+  return ids
 })
+const rows = computed(() => (hits.value || items.value).filter((i) =>
+  picked.value === null || (picked.value === 0 ? !i.location_id : below.value.has(i.location_id))))
 
-const filteredItems = computed(() => {
-  if (selectedLocId.value === null) return items.value
-  if (selectedLocId.value === 0) return items.value.filter((i) => !i.location_id)
-  return items.value.filter((i) => descendantIds.value?.has(i.location_id))
-})
+// 搜的也可能是个位置("药箱"): 服务端只比物品, 这里把名字对得上的位置一并列出来
+const places = computed(() => (hits.value ? laidOut.value.filter((l) => l.id !== picked.value && l.name.includes(q.value.trim())).slice(0, 6) : []))
+function openPlace(id) { q.value = ''; pick(id) }
 
-// Counts per location id including descendants.
-const itemCounts = computed(() => {
-  const direct = {}
-  for (const it of items.value) {
-    const k = it.location_id || 0
-    direct[k] = (direct[k] || 0) + 1
+const SORTS = [['place', '按位置'], ['recent', '最近改过的在前'], ['few', '数量少的在前']]
+const sort = ref('place')
+const byText = (a, b) => a.localeCompare(b, 'zh', { numeric: true })
+const groups = computed(() => {
+  if (hits.value) return [{ id: 'hits', items: rows.value }]
+  if (sort.value === 'recent') return [{ id: 'recent', items: rows.value }]           // 服务端就是这个顺序
+  if (sort.value === 'few') return [{ id: 'few', items: [...rows.value].sort((a, b) => a.quantity - b.quantity || byText(a.name, b.name)) }]
+  const map = new Map()
+  for (const i of rows.value) {
+    const id = i.location_id || 0
+    if (!map.has(id)) map.set(id, [])
+    map.get(id).push(i)
   }
-  // Roll up to ancestors.
-  const parentOf = new Map(locations.value.map((l) => [l.id, l.parent_id]))
-  const out = { ...direct }
-  for (const l of locations.value) {
-    if (!direct[l.id]) continue
-    let p = parentOf.get(l.id)
-    while (p) {
-      out[p] = (out[p] || 0) + direct[l.id]
-      p = parentOf.get(p)
-    }
-  }
-  return out
+  return [...map].map(([id, list]) => ({
+    id,
+    path: id === picked.value ? '' : shortPath(list[0].location_path, locations.value, loc.value?.full_path),
+    items: list.sort((a, b) => byText(a.name, b.name)),
+  })).sort((a, b) => !a.id - !b.id || byText(a.path, b.path))            // 未指定位置的排最后
 })
+const about = (i) => [groups.value[0].path === undefined && (i.location_path || '未指定位置'), i.category, i.note].filter(Boolean).join(' · ')
 
-async function quickTx(item, action) {
-  const qty = parseInt(prompt(`${action === 'take_out' ? '取出' : '存入'} ${item.name} 的数量`, '1'), 10)
-  if (!qty || qty < 1) return
-  await api.recordTx(item.id, { item_id: item.id, action, quantity: qty, location_id: item.location_id })
-  await load(true)
-  emit('changed')
+// ---- 行尾的 − +: 连着点几下合成一条, 停手才记, 免得记录里是一串"取出 1 件" ----
+const waiting = ref({}), sending = ref({})        // { 物品 id: 增减多少 }
+const timers = new Map()
+const qty = (i) => i.quantity + (waiting.value[i.id] || 0) + (sending.value[i.id] || 0)
+const shift = (map, id, n) => { map.value = { ...map.value, [id]: (map.value[id] || 0) + n } }
+function bump(i, n) {
+  if (qty(i) + n < 0) return
+  shift(waiting, i.id, n)
+  clearTimeout(timers.get(i.id)?.timer)
+  timers.set(i.id, { i, timer: setTimeout(() => record(i), 600) })
 }
-
-async function remove(item) {
-  if (!confirm(`确认删除 "${item.name}" ?`)) return
-  await api.deleteItem(item.id)
-  await load(true)
-  emit('changed')
-}
-
-async function saveItem(payload, id) {
-  if (id) await api.updateItem(id, payload)
-  else await api.createItem(payload)
-  editing.value = null
-  showNew.value = false
-  await load(true)
-  emit('changed')
-}
-
-function downloadExport() {
-  window.location.href = api.exportItemsUrl()
-}
-function downloadTemplate() {
-  window.location.href = api.importTemplateUrl()
-}
-
-async function onFilePicked(ev) {
-  const file = ev.target.files?.[0]
-  if (!file) return
-  importBusy.value = true
-  importMsg.value = ''
+async function record(i) {
+  clearTimeout(timers.get(i.id)?.timer)
+  timers.delete(i.id)
+  const n = waiting.value[i.id]
+  if (!n) return
+  shift(waiting, i.id, -n); shift(sending, i.id, n)
+  const action = n < 0 ? 'take_out' : 'put_in', quantity = Math.abs(n)
   try {
-    const r = await api.importItems(file, importMode.value)
-    importMsg.value = `✅ 导入完成: 新增 ${r.created},更新 ${r.updated} (模式: ${r.mode})`
-    await load(true)
-    emit('changed')
-  } catch (e) {
-    importMsg.value = '❌ ' + (e.message || e)
-  } finally {
-    importBusy.value = false
-    if (fileInput.value) fileInput.value.value = ''
-  }
+    const tx = await api.recordTx(i.id, { item_id: i.id, action, quantity })
+    notify(`${actionLabel(action)}「${i.name}」${quantity} 件`, { action: { label: '撤销', run: () => undo(tx.id) } })
+  } catch (e) { fail('没记上', e) }
+  await reload()
+  shift(sending, i.id, -n)
 }
+async function undo(id) {
+  try { await api.undoTx(id); notify('已撤销') } catch (e) { fail('撤销失败', e) }
+  store.invalidate()
+}
+const flush = () => { for (const { i } of [...timers.values()]) record(i) }
+onDeactivated(flush)
+onBeforeUnmount(flush)
+
+// ---- 新增、修改 ----
+const editing = ref(null)                         // null | { item, counting } ; item 为空就是新增, counting 是直接改数量
+function saved(item, again) { if (!again) editing.value = null; reload() }
+function add() { editing.value = { item: null } }
+
+// ---- 位置 ----
+const placing = ref(false), placeForm = ref(null)
+function closePlace() { if (!placeForm.value?.dirty || confirm('改动还没保存，要放弃吗？')) placing.value = false }
+async function addPlace(parent) {
+  const made = await edits.addUnder(parent)
+  if (made) pick(made.id)
+}
+async function savePlace(changes) {
+  const { name } = loc.value, ok = await edits.change(changes)
+  if (ok) { placing.value = false; edits.undoable(`「${changes[0].name || name}」已保存`) }
+  return ok
+}
+async function removePlace() {
+  const up = loc.value.parent_id
+  if (await edits.remove(loc.value.id)) { placing.value = false; picked.value = up ?? null }
+}
+
+const importing = ref(false)
+
+// ---- 自动补全 ----
+const enrich = ref(null), reviewing = ref(false)
+function undone(n) { enrich.value.undone(n); reload() }
+function openItem(id) {
+  const item = items.value.find((i) => i.id === id)
+  if (item) editing.value = { item }
+}
+
+// 从别的页面跳过来看某件物品或某个位置。一律重读: 记录页上那条可能是群机器人刚记的, 这里还不知道
+watch(() => nav.target, async (t) => {
+  if (!t || nav.tab !== 'items') return
+  const { itemId, locationId } = takeTarget()
+  try { [locations.value, items.value] = await store.loadAll(true) } catch { return }      // 读不到的话 load 会说
+  q.value = ''
+  if (locationId) pick(locationId)
+  const item = items.value.find((i) => i.id === itemId)
+  if (item) { picked.value = item.location_id ?? 0; editing.value = { item } }
+  else if (itemId) notify('这件物品已经不在了')
+}, { immediate: true })
 </script>
 
 <template>
-  <div class="grid grid-cols-1 lg:grid-cols-[260px_1fr] gap-4">
-    <aside class="card p-3 lg:sticky lg:top-20 self-start max-h-[80vh] overflow-auto">
-      <div class="label mb-2">位置 (树)</div>
-      <LocationTree :locations="locations" :selected-id="selectedLocId"
-                    :item-counts="itemCounts" @select="(id) => selectedLocId = id" />
+  <div class="page">
+    <aside class="card side">
+      <header class="flex items-center gap-2 pl-4 pr-1 pt-1">
+        <h2 class="flex-1 text-sm font-semibold text-slate-900">位置</h2>
+        <button type="button" class="btn btn-ghost" @click="addPlace(null)"><Icon name="plus" />加房间</button>
+      </header>
+      <LocationTree class="p-2" :locations="laidOut" :selected-id="picked" :item-counts="counts" @select="pick" />
     </aside>
 
-    <section class="space-y-3">
-      <div class="card p-3 flex flex-wrap gap-2 items-center">
-        <input v-model="q" class="input flex-1 min-w-[200px]" placeholder="🔎 搜索物品(支持别名/分类/标签)" />
-        <button class="btn btn-primary" @click="showNew = true">+ 新增</button>
-        <button class="btn btn-secondary" @click="downloadExport">⬇ 导出 CSV</button>
-        <button class="btn btn-secondary" @click="downloadTemplate">📄 导入模板</button>
-        <!-- Import mode + file picker stay on the same line, never split by wrap. -->
-        <div class="flex gap-2 items-center flex-shrink-0">
-          <select v-model="importMode" class="input w-auto">
-            <option value="upsert">合并 (按名称匹配更新)</option>
-            <option value="append">追加</option>
-            <option value="replace">替换全部</option>
-          </select>
-          <label class="btn btn-primary cursor-pointer flex-shrink-0">
-            ⬆ 导入 CSV
-            <input ref="fileInput" type="file" accept=".csv,text/csv" class="hidden"
-                   :disabled="importBusy" @change="onFilePicked" />
-          </label>
-        </div>
-      </div>
-      <div v-if="importMsg" class="text-sm" :class="importMsg.startsWith('✅') ? 'text-emerald-700' : 'text-red-600'">
-        {{ importMsg }}
+    <section class="min-w-0">
+      <div class="bar">
+        <label class="relative min-w-[8.5rem] flex-1">
+          <Icon name="search" class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" :size="18" />
+          <input v-model="q" type="search" class="input pl-10" :placeholder="loc ? `在${loc.name}里找` : '找物品'" aria-label="找物品" />
+        </label>
+        <button type="button" class="btn btn-primary" @click="add"><Icon name="plus" />新增物品</button>
+        <MoreMenu>
+          <button type="button" @click="importing = true"><Icon name="upload" />导入表格</button>
+          <a :href="api.exportItemsUrl()" download><Icon name="download" />导出表格</a>
+          <button type="button" @click="reviewing = true"><Icon name="spark" />看自动补了什么</button>
+        </MoreMenu>
       </div>
 
-      <div class="card overflow-hidden">
-        <div class="bg-slate-50 px-3 py-2 text-xs text-slate-500 flex justify-between">
-          <span>共 {{ filteredItems.length }} 件</span>
-          <span v-if="selectedLocId !== null">已筛选当前位置(含子节点)</span>
+      <header class="flex flex-wrap items-center gap-x-2 gap-y-1 pb-3 pt-2">
+        <div class="min-w-0 flex-1">
+          <h2 class="break-words text-lg font-semibold leading-7 text-slate-900 max-md:hidden">{{ title }}</h2>
+          <button type="button" class="btn btn-ghost -ml-3 max-w-full !text-lg !font-semibold !text-slate-900 md:hidden" aria-haspopup="dialog" @click="choosing = true">
+            <span class="truncate">{{ title }}</span><Icon name="down" :size="18" class="shrink-0" />
+          </button>
+          <p v-if="ready" class="hint"><template v-if="trail">{{ trail }} · </template>{{ hits ? `找到 ${rows.length} 种` : `${rows.length} 种` }}</p>
         </div>
-        <table class="w-full text-sm">
-          <thead class="bg-slate-50 text-slate-500">
-            <tr>
-              <th class="text-left p-2">名称 / 别名 / 备注</th>
-              <th class="text-left p-2">分类 · 标签</th>
-              <th class="text-left p-2">位置</th>
-              <th class="text-right p-2">数量</th>
-              <th class="text-right p-2">单价</th>
-              <th class="text-right p-2">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="it in filteredItems" :key="it.id" class="border-t hover:bg-slate-50 align-top">
-              <td class="p-2">
-                <div class="font-medium">{{ it.name }}</div>
-                <div v-if="it.aliases" class="text-xs text-slate-400">别名: {{ it.aliases }}</div>
-                <div v-if="it.note" class="text-xs text-slate-600 mt-0.5 whitespace-pre-line">📝 {{ it.note }}</div>
-              </td>
-              <td class="p-2">
-                <div v-if="it.category"><span class="tag">{{ it.category }}</span></div>
-                <div v-if="it.tags" class="text-xs text-slate-400 mt-0.5">{{ it.tags }}</div>
-              </td>
-              <td class="p-2 text-slate-600">{{ it.location_path || '—' }}</td>
-              <td class="p-2 text-right font-mono">{{ it.quantity }}</td>
-              <td class="p-2 text-right font-mono">{{ it.price ? '¥' + it.price.toFixed(2) : '—' }}</td>
-              <td class="p-2 text-right whitespace-nowrap space-x-1">
-                <button class="btn btn-secondary text-xs" @click="quickTx(it, 'put_in')" title="存入">+</button>
-                <button class="btn btn-secondary text-xs" @click="quickTx(it, 'take_out')" title="取出">−</button>
-                <button class="btn btn-secondary text-xs" @click="editing = it">编辑</button>
-                <button class="btn btn-danger text-xs" @click="remove(it)">删</button>
-              </td>
-            </tr>
-            <tr v-if="!filteredItems.length"><td colspan="6" class="p-6 text-center text-slate-400">无物品</td></tr>
-          </tbody>
-        </table>
+        <template v-if="loc">
+          <button type="button" class="btn btn-ghost" @click="placing = true"><Icon name="edit" />编辑位置</button>
+          <button type="button" class="btn btn-ghost" @click="addPlace(loc)"><Icon name="plus" />{{ loc.kind === 'home' ? '加一个房间' : '里面加个位置' }}</button>
+          <button type="button" class="btn btn-ghost" @click="go('space', { locationId: loc.id })"><Icon name="cube" />在空间里看</button>
+        </template>
+        <select v-if="!hits && rows.length > 1" v-model="sort" class="input !w-auto" aria-label="排列顺序">
+          <option v-for="[id, text] in SORTS" :key="id" :value="id">{{ text }}</option>
+        </select>
+      </header>
+
+      <EnrichLine ref="enrich" :refresh-key="refreshKey" :shown="ready && picked === null && !hits" @changed="reload" @review="reviewing = true" />
+
+      <div v-if="places.length" class="flex flex-wrap items-center gap-2 pb-3">
+        <button v-for="l in places" :key="l.id" type="button" class="btn btn-secondary max-w-full" @click="openPlace(l.id)">
+          <Icon :name="l.shape || l.kind" :size="18" class="shrink-0 text-slate-500" /><span class="truncate">看{{ l.name }}里的 {{ counts[l.id] || 0 }} 种</span>
+        </button>
+      </div>
+
+      <div v-if="!ready && failed" class="card flex flex-col items-center gap-3 px-6 py-14 text-center" role="alert">
+        <Icon name="alert" :size="28" class="text-red-700" />
+        <p class="max-w-sm break-words text-sm text-slate-700">读取失败：{{ failed }}</p>
+        <button type="button" class="btn btn-secondary" @click="load">再试一次</button>
+      </div>
+      <div v-else-if="!ready" class="card space-y-3 p-4" aria-label="正在加载"><div v-for="n in 7" :key="n" class="skeleton h-9"></div></div>
+
+      <div v-else-if="rows.length" class="card overflow-hidden">
+        <section v-for="g in groups" :key="g.id" class="group">
+          <button v-if="g.path" type="button" class="group-head" @click="pick(g.id)">{{ g.path }}</button>
+          <div v-for="i in g.items" :key="i.id" class="row">
+            <button type="button" class="open" @click="editing = { item: i }">
+              <span class="break-words text-slate-900">{{ i.name }}</span>
+              <span v-if="i.aliases" class="ml-2 text-[13px] text-slate-500">{{ i.aliases }}</span>
+              <span v-if="about(i)" class="block text-[13px] leading-5 text-slate-500">{{ about(i) }}</span>
+            </button>
+            <button type="button" class="btn btn-ghost btn-icon" :disabled="!qty(i)" :aria-label="`取出一件${i.name}`" @click="bump(i, -1)"><Icon name="minus" :size="18" /></button>
+            <button type="button" :class="['count', qty(i) ? 'text-base text-slate-900' : 'text-[13px] text-amber-800']" title="直接改数量" @click="editing = { item: i, counting: true }"><span aria-live="polite">{{ qty(i) || '用完了' }}</span></button>
+            <button type="button" class="btn btn-ghost btn-icon" :aria-label="`放入一件${i.name}`" @click="bump(i, 1)"><Icon name="plus" :size="18" /></button>
+          </div>
+        </section>
+      </div>
+
+      <div v-else class="card flex flex-col items-center gap-3 px-6 py-14 text-center">
+        <Icon :name="hits ? 'search' : 'items'" :size="28" class="text-slate-400" />
+        <template v-if="hits">
+          <p class="max-w-sm text-sm text-slate-600">{{ picked === null ? '' : `${title}里` }}没有叫「{{ q.trim() }}」的东西。</p>
+          <button v-if="picked !== null" type="button" class="btn btn-secondary" @click="picked = null">在全部物品里找</button>
+          <button v-else type="button" class="btn btn-secondary" @click="q = ''">看全部物品</button>
+        </template>
+        <template v-else>
+          <p class="max-w-sm text-sm text-slate-600">{{ picked === null ? '还没有登记物品。可以一件件添加，也可以把整理好的表格导进来，或者到语音页说“把剪刀放进客厅抽屉”。' : `${title}里还没有东西。` }}</p>
+          <div class="flex flex-wrap justify-center gap-2">
+            <button type="button" class="btn btn-secondary" @click="add"><Icon name="plus" />新增物品</button>
+            <button v-if="picked === null" type="button" class="btn btn-ghost" @click="importing = true"><Icon name="upload" />导入表格</button>
+          </div>
+        </template>
       </div>
     </section>
 
-    <ItemEditor v-if="showNew" :locations="locations"
-      :default-location-id="selectedLocId && selectedLocId > 0 ? selectedLocId : null"
-      @cancel="showNew=false" @save="(p) => saveItem(p, null)" />
-    <ItemEditor v-if="editing" :item="editing" :locations="locations"
-      @cancel="editing=null" @save="(p) => saveItem(p, editing.id)" />
+    <EnrichLog v-if="reviewing" :refresh-key="refreshKey" @close="reviewing = false" @open="openItem" @undone="undone" />
+
+    <ItemEditor v-if="editing" :item="editing.item" :items="items" :locations="locations" :location-id="picked || null" :counting="editing.counting"
+                @close="editing = null" @saved="saved" @removed="saved" />
+
+    <Sheet v-if="choosing" title="看哪里的东西" @close="choosing = false">
+      <LocationTree class="-mx-2" :locations="laidOut" :selected-id="picked" :item-counts="counts" @select="pick" />
+      <template #actions><button type="button" class="btn btn-secondary" @click="addPlace(null)"><Icon name="plus" />加房间</button></template>
+    </Sheet>
+
+    <Sheet v-if="placing && loc" title="编辑位置" :note="loc.full_path" @close="closePlace">
+      <LocationForm ref="placeForm" :key="loc.id" :loc="loc" :locations="locations" :save="savePlace" @remove="removePlace" />
+    </Sheet>
+
+    <ImportSheet v-if="importing" :locations="locations" @close="importing = false" @done="reload" />
   </div>
 </template>
+
+<style scoped>
+.page { @apply grid gap-4; }
+.side { @apply hidden; }
+@media (min-width: 768px) {
+  .page { grid-template-columns: 236px minmax(0, 1fr); }
+  .side { @apply sticky block self-start overflow-y-auto overscroll-contain; top: calc(var(--bar) + 1rem); max-height: var(--page); }
+}
+@media (min-width: 1024px) { .page { grid-template-columns: 284px minmax(0, 1fr); } }
+/* 搜索和新增一直够得着: 粘在顶栏下面, 底色盖住滚过去的行 */
+.bar { @apply sticky z-10 -mx-1 flex items-center gap-2 bg-slate-100 px-1 pb-2 pt-3 sm:pt-4 -mt-3 sm:-mt-4; top: var(--bar); }
+.group + .group { @apply border-t border-slate-200; }
+.group-head { @apply block w-full px-4 pb-0.5 pt-3 text-left text-[13px] font-medium text-slate-500 transition-colors duration-150 hover:text-slate-900; }
+.row { @apply flex items-center pr-1.5; }
+.row + .row { @apply border-t border-slate-100; }
+.count { @apply w-12 self-stretch text-center transition-colors duration-150 hover:bg-slate-50 active:bg-slate-100; }
+.open { @apply min-w-0 flex-1 self-stretch py-2 pl-4 pr-2 text-left text-[15px] leading-6 transition-colors duration-150 hover:bg-slate-50 active:bg-slate-100; min-height: calc(var(--tap) + 8px); }
+</style>

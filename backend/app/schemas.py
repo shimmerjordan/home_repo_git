@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -52,7 +52,7 @@ class ItemBase(BaseModel):
 
 
 class ItemCreate(ItemBase):
-    pass
+    quantity: int = Field(1, ge=0)
 
 
 class ItemUpdate(BaseModel):
@@ -60,7 +60,7 @@ class ItemUpdate(BaseModel):
     aliases: Optional[str] = None
     category: Optional[str] = None
     tags: Optional[str] = None
-    quantity: Optional[int] = None
+    quantity: Optional[int] = Field(None, ge=0)
     price: Optional[float] = None
     note: Optional[str] = None
     location_id: Optional[int] = None
@@ -84,7 +84,7 @@ class TransactionCreate(BaseModel):
     item_id: int
     # consume = "用完了/扔了", semantically distinct from take_out (借出, needs return).
     action: str = Field(pattern="^(take_out|put_in|adjust|consume)$")
-    quantity: int = 1
+    quantity: int = Field(1, ge=0)
     location_id: Optional[int] = None
     note: str = ""
 
@@ -97,9 +97,10 @@ class TransactionOut(BaseModel):
     quantity: int
     location_id: Optional[int]
     location_path: Optional[str] = None
+    from_location_path: Optional[str] = None    # 只有挪动 (move) 才有: 从哪挪过来的
     note: str
     created_at: datetime
-    # 能否一键回撤。服务端算而不是前端猜: 前端只拿到最近 N 条, 判断不了
+    # 能不能撤销。服务端算而不是前端猜: 前端只拿到最近 N 条, 判断不了
     # "这是不是该物品的最后一条流水" (/api/revise/undo 的硬护栏)。
     undoable: bool = False
     undo_note: str = ""
@@ -124,7 +125,14 @@ class IntentCandidate(BaseModel):
 
 class IntentRecommendation(BaseModel):
     item_id: int
+    need: str = ""       # 属于哪一类需要, 如 "消毒止血"; 前端按它分组
     purpose: str = ""
+
+
+class IntentMissing(BaseModel):
+    """办这件事该有、但家里没找到的东西。"""
+    name: str
+    need: str = ""
 
 
 class IntentOption(BaseModel):
@@ -139,6 +147,9 @@ class IntentOption(BaseModel):
     label: str = ""
     sublabel: str = ""
     score: Optional[float] = None
+    quantity: Optional[int] = None      # 放东西时: 选它就加几件, 0 = 件数不变, 只换位置
+    stock: Optional[int] = None         # 现在有几件
+    still_out: int = 0                  # 拿走过、还没放回的件数
 
 
 class IntentOperationResult(BaseModel):
@@ -148,6 +159,8 @@ class IntentOperationResult(BaseModel):
     item_id: Optional[int] = None
     item_name: Optional[str] = None
     quantity: int = 1
+    # intent=put_in 时: 没说几件、家里就有 —— 是换个地方, 件数不变。
+    keep_quantity: bool = False
     executed: bool = False
     transaction_id: Optional[int] = None
     speech: str = ""
@@ -178,12 +191,15 @@ class IntentResult(BaseModel):
     # applied = 用户确认后执行完。
     stage: str = "direct"
     plan_id: Optional[str] = None
+    # local = 本地听懂的, 没问模型 (context.force_ai=true 可以让模型重想); ai = 模型答的。
+    source: str = "ai"
     confidence: float
     speech: str  # what to read out loud to the user
     needs_confirmation: bool = False
     pending_action: Optional[dict[str, Any]] = None  # to replay if user confirms
     candidates: list[IntentCandidate] = []
     recommendations: list[IntentRecommendation] = []
+    missing: list[IntentMissing] = []
     executed: bool = False
     transaction_id: Optional[int] = None
     operations: list[IntentOperationResult] = []  # batch utterances: one entry per op
@@ -198,6 +214,7 @@ class IntentDecision(BaseModel):
     location_id: Optional[int] = None
     location_name: Optional[str] = None
     quantity: int = 1
+    keep_quantity: bool = False     # intent=put_in 且选了已有物品时: 只换位置, 不看 quantity
 
 
 class IntentApply(BaseModel):
@@ -224,6 +241,8 @@ class LLMConfigPatch(BaseModel):
 
 class VoiceConfigPatch(BaseModel):
     wake_words: Optional[list[str]] = None
+    stt: Optional[Literal["auto", "local", "whisper", "browser"]] = None
+    phrases: Optional[list[str]] = None
     confidence_threshold: Optional[float] = None
     confirm_before_llm: Optional[bool] = None
     confirm_before_apply: Optional[bool] = None
@@ -275,9 +294,14 @@ class WebDAVConfigPatch(BaseModel):
     keep_monthly: Optional[int] = None
 
 
+class EnrichConfigPatch(BaseModel):
+    auto: Optional[bool] = None
+
+
 class ConfigPatch(BaseModel):
     llm: Optional[LLMConfigPatch] = None
     voice: Optional[VoiceConfigPatch] = None
+    enrich: Optional[EnrichConfigPatch] = None
     dingtalk: Optional[DingTalkConfigPatch] = None
     telegram: Optional[TelegramConfigPatch] = None
     feishu: Optional[FeishuConfigPatch] = None

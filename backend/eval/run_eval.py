@@ -7,6 +7,11 @@
   python -m eval.run_eval --thinking disabled  # 对比关掉思考的准确率与耗时
   python -m eval.run_eval --only multi,mixed   # 只跑某几类
   python -m eval.run_eval --compare            # 512 vs 4096 两档对比
+  python -m eval.run_eval --live --only need   # 用设置页里正在用的模型跑, 不录音
+
+这里量的是**模型**: 本地就能听懂的话 (llm/quick.py、llm/situations.py) 也照样拿去问它。
+本地通道自己的标注集在 local_cases.py, 用 python -m eval.run_local 跑; 这边最后只顺带报一下
+同一批话本地能接住几条、对几条。
 
 评的是 parse_intent + plan_operations 的联合结果 —— 也就是用户在
 「最新识别结果」里真正会看到的那份方案。默认**不落库**: 每个 case 都用一份
@@ -19,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -26,26 +32,39 @@ import sys
 import time
 from collections import defaultdict
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests"))
 
 from _fixtures import make_session, seed                    # noqa: E402
+from _household import seed_household                       # noqa: E402
 from app.config import AppConfig, store                     # noqa: E402
 from app.llm import client as llm_client                    # noqa: E402
 from app.llm import intent as I                             # noqa: E402
 from eval.cases import CASES                                # noqa: E402
 
 CASSETTE_DIR = Path(__file__).resolve().parent / "cassettes"
+SEEDS = {None: seed, "household": seed_household}
+
+
+class CassetteMissing(Exception):
+    """回放时没有对应的录音。
+
+    故意不继承 LLMError: 业务代码会接住 LLMError 走降级 (比如补问推荐失败就沿用
+    上一次的结果), 缺录音混在里面会被悄悄吞掉, 看着像通过了。
+    """
 
 
 # ---- cassette: 把真实响应录下来, 之后能离线重跑 ----------------------------
 
 def _key(cfg, messages, tools, max_tokens) -> str:
+    # I.TOOLS 只记"有没有": 老录音的文件名就是这么算的, 它的改动由 _check_tools_hash 拦。
+    # 别的工具整份进 key, 改了自然对不上录音。
     blob = json.dumps({
         "model": cfg.model, "thinking": cfg.thinking, "effort": cfg.effort,
         "max_tokens": max_tokens or cfg.max_tokens,
-        "messages": messages, "tools": bool(tools),
+        "messages": messages, "tools": tools if tools and tools != I.TOOLS else bool(tools),
     }, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()[:32]
 
@@ -97,8 +116,7 @@ def install_cassette(mode: str):
         if path.exists():
             return json.loads(path.read_text(encoding="utf-8"))
         if mode == "replay":
-            raise llm_client.LLMError(
-                f"cassette 缺失 {k} —— 先不带 --replay 跑一次把它录下来")
+            raise CassetteMissing(f"{k} —— 先不带 --replay 跑一次把它录下来")
         out = await original(self, messages, tools=tools, force_json=force_json,
                             force_tool=force_tool, max_tokens=max_tokens)
         path.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
@@ -220,7 +238,21 @@ def _check_after(db, expects: list[dict]) -> bool:
     return True
 
 
+def _score_picks(want: dict, result) -> dict:
+    """推荐类: 该有的有没有, 有没有塞进来不相干的。看的是用户最后看到的物品名。"""
+    got = [c["item_name"] for c in result.get("candidates") or []]
+    must = [m if isinstance(m, tuple) else (m,) for m in want["must"]]
+    fine = {*want["ok"], *(name for group in must for name in group)}
+    misses = [" 或 ".join(group) for group in must if not set(group) & set(got)]
+    extra = [name for name in got if name not in fine]
+    extra += [f"写操作 {o['intent']}" for o in result.get("operations") or [] if o.get("pending")]
+    return dict(count_ok=not extra, target_ok=not misses, exact=not extra and not misses,
+                matched=len(must) - len(misses), got=len(got), misses=misses, extra=extra)
+
+
 def score_case(case, result, after_ok=None) -> dict:
+    if case.get("picks"):
+        return dict(_score_picks(case["picks"], result), after_ok=after_ok)
     ops = result.get("operations") or []
     exp_ops = case["ops"]
     if case.get("expect_readonly"):
@@ -256,11 +288,13 @@ def _case_ok(r: dict) -> bool:
 
 
 def _flag(r: dict) -> str:
-    """OK / BAD / XFAIL (已知不过) / XPASS (标了 xfail 却过了 —— 该把标记去掉)。
+    """OK / BAD / XFAIL (已知不过) / XPASS (标了 xfail 却过了 —— 该把标记去掉) / TODO (待录音)。
 
     xfail 只豁免准确性, 不豁免 err: 回放时抛异常意味着 cassette 缺失或代码炸了,
     那是真问题, 不能被"已知不过"盖过去。
     """
+    if r.get("todo"):
+        return "TODO"
     ok = _case_ok(r)
     if not r.get("xfail"):
         return "OK " if ok else "BAD"
@@ -269,16 +303,43 @@ def _flag(r: dict) -> str:
     return "XPASS" if ok else "XFAIL"
 
 
+@contextlib.contextmanager
+def model_only():
+    """关掉本地通道, 每句都问模型。"某处有什么"照旧查库: 加本地通道之前它就不问模型。"""
+    with patch.object(I.quick, "parse", return_value=None), patch.object(I.situations, "advise", return_value=None):
+        yield
+
+
+def report_local(cfg: AppConfig, cases) -> int:
+    """同一批话, 本地通道能接住几条、对不对。返回接错的条数。"""
+    caught, wrong = 0, []
+    for case in cases:
+        db = make_session()
+        SEEDS[case.get("fixture")](db)
+        parsed = I.answer_locally(case["text"], db, cfg)
+        if parsed:
+            caught += 1
+            s = score_case(case, I.execute_intent(db, case["text"], parsed, cfg, plan_only=True))
+            if not s["exact"]:
+                wrong.append(f"  {case['id']}: {case['text']}  漏 {s['misses']} 多 {s['extra']}")
+        db.close()
+    print(f"\n本地通道: {len(cases)} 条里接住 {caught} 条 (不用问模型), 对 {caught - len(wrong)} 条")
+    print("\n".join(wrong), end="\n" if wrong else "")
+    return len(wrong)
+
+
 async def run_once(cfg: AppConfig, cases, verbose=False) -> dict:
     rows = []
     for case in cases:
         db = make_session()
-        seed(db)
+        SEEDS[case.get("fixture")](db)
         t0 = time.time()
         err = None
+        todo = False
         after_ok = None
         try:
-            out = await I.parse_intent(case["text"], db, cfg)
+            with model_only():
+                out = await I.parse_intent(case["text"], db, cfg)
             plan_result = I.execute_intent(db, case["text"], out["parsed"], cfg, plan_only=True)
             result = plan_result
             if case.get("decisions"):
@@ -295,17 +356,20 @@ async def run_once(cfg: AppConfig, cases, verbose=False) -> dict:
                 after_ok = _check_after(db, case["after"])
         except Exception as exc:                        # noqa: BLE001
             err = f"{type(exc).__name__}: {exc}"
+            todo = isinstance(exc, CassetteMissing) and bool(case.get("unrecorded"))
             result = {"operations": []}
         ms = (time.time() - t0) * 1000
         s = score_case(case, result, after_ok=after_ok)
         s.update(id=case["id"], cat=case["cat"], text=case["text"], ms=ms, err=err,
-                 stage=result.get("stage"), xfail=case.get("xfail"))
+                 stage=result.get("stage"), xfail=case.get("xfail"), todo=todo,
+                 unrecorded=case.get("unrecorded"))
         rows.append(s)
         if verbose:
             flag = _flag(s)
+            want = len((case.get("picks") or {}).get("must") or case["ops"])
             print(f"  [{flag}] {case['id']:22s} {ms:6.0f}ms  "
-                  f"期望{len(case['ops'])}条/实得{s['got']}条"
-                  + (f"  ← {err}" if err else ""))
+                  f"期望{want}条/实得{s['got']}条"
+                  + (f"  ← {err}" if err and not todo else ""))
         db.close()
     return {"rows": rows}
 
@@ -322,10 +386,21 @@ def _after_pct(rs: list[dict]) -> str:
 
 
 def report(label: str, rows: list[dict]) -> None:
+    print(f"\n===== {label} =====")
+    # 没录音的不进准确率, 但要一条条列出来, 免得"回放全过"被误读成都验过了。
+    todo = [r for r in rows if _flag(r) == "TODO"]
+    if todo:
+        print(f"待录音 {len(todo)} 条 (没有跑, 也不计入下表): " + ", ".join(r["id"] for r in todo))
+    rows = [r for r in rows if _flag(r) != "TODO"]
+    recorded = [r["id"] for r in rows if r.get("unrecorded") and not r["err"]]
+    if recorded:
+        print(f"已经跑通 {len(recorded)} 条标着 unrecorded 的; 录音入库后请去掉标记: "
+              + ", ".join(recorded))
+    if not rows:
+        return
     by_cat: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
         by_cat[r["cat"]].append(r)
-    print(f"\n===== {label} =====")
     print(f"{'分类':<12}{'条数':>4}{'全对':>7}{'条数对':>8}{'目标对':>8}{'落库对':>8}{'均耗时':>9}")
     for cat in sorted(by_cat):
         rs = by_cat[cat]
@@ -383,10 +458,11 @@ def build_cfg(args) -> AppConfig:
     跟着线上配置飘的话, 用户在设置页动一下模型, --replay 就全部 miss。
     反过来 base_url/api_key 不能进版本库, 所以只从运行时配置或环境变量取,
     而 --replay 压根不发请求, 缺了也无所谓。
+    --live 反其道而行: 就是要量"我现在用的这个模型准不准", 所以不套用钉死的参数。
     """
     cfg = store.get()
     pinned = json.loads(EVAL_CONFIG.read_text(encoding="utf-8")).get("llm", {})
-    for field, value in pinned.items():
+    for field, value in ({} if args.live else pinned).items():
         if hasattr(cfg.llm, field):
             setattr(cfg.llm, field, value)
     cfg.llm.base_url = os.getenv("EVAL_LLM_BASE_URL") or cfg.llm.base_url
@@ -404,13 +480,15 @@ def build_cfg(args) -> AppConfig:
 def exit_code_for(rows: list[dict]) -> int:
     """整轮的退出码。抽成函数是为了能被测试直接打到 —— 以前测试里手抄了一份
     规则副本, 改坏 main() 里那行它照样全绿, 而那正是 CI 门禁本身。"""
-    return 0 if all(_flag(r) in ("OK ", "XFAIL", "XPASS") for r in rows) else 1
+    return 0 if all(_flag(r) in ("OK ", "XFAIL", "XPASS", "TODO") for r in rows) else 1
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--replay", action="store_true", help="只用 cassette, 不联网")
     ap.add_argument("--no-record", action="store_true", help="联网但不写 cassette")
+    ap.add_argument("--live", action="store_true",
+                    help="用设置页里正在用的模型跑 (不套用 eval_config.json, 也不写 cassette)")
     ap.add_argument("--max-tokens", type=int)
     ap.add_argument("--thinking", choices=["", "adaptive", "disabled"])
     ap.add_argument("--model")
@@ -432,7 +510,8 @@ def main() -> int:
         print("没有匹配的 case")
         return 2
 
-    install_cassette("replay" if args.replay else ("off" if args.no_record else "record"))
+    install_cassette("replay" if args.replay else
+                     "off" if args.no_record or args.live else "record")
 
     if args.compare:
         for mt in (512, 4096):
@@ -447,7 +526,7 @@ def main() -> int:
           f"thinking={cfg.llm.thinking or '(不传)'} cases={len(cases)}")
     out = asyncio.run(run_once(cfg, cases, verbose=not args.quiet))
     report("总览", out["rows"])
-    return exit_code_for(out["rows"])
+    return exit_code_for(out["rows"]) or min(1, report_local(cfg, cases))
 
 
 if __name__ == "__main__":

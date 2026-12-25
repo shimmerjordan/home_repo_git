@@ -21,12 +21,12 @@ NAS 主动出站 HTTPS,Telegram 服务器无需访问 NAS。**关闭机器人时
 ## 2. 拿 chat_id / user_id (可选,做白名单用)
 
 - 把机器人加到群,随便发一句
-- 打开服务的 **诊断** 页或后端日志,搜 `telegram from=` 行,旁边就是 chat_id 和 user_id
+- 打开服务的 设置 → 诊断,或看后端日志,搜 `telegram from=` 行,旁边就是 chat_id 和 user_id
 - 或临时访问 `https://api.telegram.org/bot<token>/getUpdates` 看 `chat.id` / `from.id`
 
 ## 3. 填配置
 
-- 设置页 → **✈️ Telegram** → 勾选启用 + 粘 token + 可选白名单 → 保存
+- 设置 → 群机器人 → Telegram → 勾选启用 + 粘 token + 可选白名单 → 保存
 - 保存后**无需重启服务**,后端 `_reload_event` 会立刻让 poller 用新 token 工作
 
 ## 4. 在群里发指令
@@ -38,7 +38,8 @@ NAS 主动出站 HTTPS,Telegram 服务器无需访问 NAS。**关闭机器人时
 我发烧了家里有什么药
 ```
 
-机器人静默执行,直接返回结果(Markdown 格式)。
+说得清楚的直接做,回一段纯文本;删东西这类有风险的先回方案,等你回"确认",规则见
+[通用行为](README.md#通用行为)。
 
 ## 翻墙说明
 

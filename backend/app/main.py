@@ -10,10 +10,12 @@ from .routers import audit as audit_router
 from .routers import backup as backup_router
 from .routers import diag as diag_router
 from .routers import dingtalk as dingtalk_router
+from .routers import enrich as enrich_router
 from .routers import items as items_router
 from .routers import locations as locations_router
 from .routers import revise as revise_router
 from .routers import settings as settings_router
+from .routers import stt as stt_router
 from .routers import voice as voice_router
 from .services.logbuffer import app_log, install as install_logbuffer
 
@@ -59,6 +61,8 @@ app.include_router(items_router.recent_router)
 app.include_router(locations_router.router)
 app.include_router(revise_router.router)
 app.include_router(voice_router.router)
+app.include_router(stt_router.router)
+app.include_router(enrich_router.router)
 app.include_router(settings_router.router)
 app.include_router(diag_router.router)
 app.include_router(audit_router.router)
@@ -109,6 +113,9 @@ async def _startup():
         _bk.start()
     except Exception as exc:
         app_log.warning("backup scheduler failed to start: %s", exc)
+    # 新登记的物品自动补分类和别名。平时不占线程, 有东西要补才起一个。
+    from .services import enrich as _en
+    _en.start()
 
 
 @app.on_event("shutdown")

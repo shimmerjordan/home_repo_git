@@ -1,4 +1,7 @@
 data/
+# 上一条会把旧版本导出的测试样本也盖掉, 单测要读它们
+!backend/tests/data/
+backend/tests/data/*.db
 node_modules/
 dist/
 __pycache__/

@@ -24,6 +24,11 @@ def ensure_columns(engine: Engine) -> None:
         "items": [
             ("pos_x", "REAL"),
             ("pos_z", "REAL"),
+            ("enriched_for", "VARCHAR(200) DEFAULT ''"),
+        ],
+        "transactions": [
+            ("from_quantity", "INTEGER"),
+            ("from_location_id", "INTEGER"),
         ],
     }
     with engine.begin() as conn:
@@ -76,7 +81,7 @@ def migrate_to_home(engine: Engine) -> None:
         res = conn.execute(_sql_text(
             "INSERT INTO locations (name, kind, parent_id, note, geometry, uuid, created_at) "
             "VALUES (:n, 'home', NULL, :note, :g, :u, :ts)"
-        ), {"n": "我家", "note": "自动迁移生成,可在 3D 页改名",
+        ), {"n": "我家", "note": "自动迁移生成, 可在「空间」页改名",
             "g": geo, "u": str(_uuid.uuid4()), "ts": _dt.now().isoformat()})
         home_id = res.lastrowid
         for oid, _name in orphans:

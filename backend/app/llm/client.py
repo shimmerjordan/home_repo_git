@@ -18,9 +18,34 @@ from ..config import LLMConfig
 
 log = logging.getLogger("storage.llm")
 
+CONNECT_TIMEOUT = 8
+
 
 class LLMError(RuntimeError):
-    pass
+    """str(exc) 带着上游的原话, 只进日志; 给人看的是下面两句。
+
+    unreachable: 压根没问到模型时的原因 ("密钥不对或者过期了")。空串 = 问到了, 回答没法用。
+    """
+
+    def __init__(self, message: str, *, unreachable: str = ""):
+        super().__init__(message)
+        self.unreachable = unreachable
+
+    @property
+    def brief(self) -> str:
+        """接在"模型"后面的半句, 会念出来。"""
+        return "连不上" if self.unreachable else "没答明白"
+
+    @property
+    def why(self) -> str:
+        return self.brief + (f": {self.unreachable}" if self.unreachable else "")
+
+
+# HTTP 状态码 → 人话。没列的 5xx 是对方的问题, 其余是请求本身被拒。
+_HTTP_WHY = {
+    401: "密钥不对或者过期了", 402: "余额不足", 403: "密钥没有权限", 404: "地址或模型名不对",
+    429: "请求太频繁, 或者额度用完了",
+}
 
 
 class LLMTruncated(LLMError):
@@ -36,6 +61,18 @@ class LLMTruncated(LLMError):
     def __init__(self, message: str, *, max_tokens: int = 0):
         super().__init__(message)
         self.max_tokens = max_tokens
+
+
+# 关思考的参数各家叫法不一样, 一起带上: DeepSeek/GLM/豆包、硅基流动/阿里百炼、vLLM。多数服务商不认识的
+# 就当没看见; 较真的会直接拒掉, 那就去掉再问一次, 并且记住这家不收, 别每句话都先碰一次钉子。
+_NO_THINKING = {
+    "thinking": {"type": "disabled"},
+    "enable_thinking": False,
+    "chat_template_kwargs": {"enable_thinking": False},
+}
+_refuses_no_thinking: set[tuple[str, str]] = set()      # (base_url, model)
+# 本机 Ollama 上的 qwen3 上面几个参数全都不理 (0.10.1 实测), 只认写在话里的这个开关。
+_QWEN3 = re.compile(r"qwen-?3", re.I)
 
 
 def _strip_json(text: str) -> str:
@@ -173,6 +210,12 @@ class LLMClient:
                 "temperature": self.cfg.temperature,
             }
             payload["max_tokens"] = self._effective_max_tokens(max_tokens)
+            if self.cfg.thinking == "disabled":
+                if (self.cfg.base_url, self.cfg.model) not in _refuses_no_thinking:
+                    payload.update(_NO_THINKING)
+                if _QWEN3.search(self.cfg.model):
+                    *before, last = messages
+                    payload["messages"] = [*before, {**last, "content": f"{last.get('content') or ''} /no_think"}]
             if use_tools:
                 payload["tools"] = tools
                 payload["tool_choice"] = (
@@ -187,27 +230,39 @@ class LLMClient:
                   self._url, self.cfg.model, use_tools, len(messages))
         started = time.time()
         try:
-            async with httpx.AsyncClient(timeout=self.cfg.timeout) as client:
+            # 地址不通的早点放弃, 好退回本地的答案; 连上了就耐心等。
+            timeout = httpx.Timeout(self.cfg.timeout, connect=min(CONNECT_TIMEOUT, self.cfg.timeout))
+            async with httpx.AsyncClient(timeout=timeout) as client:
                 resp = await client.post(self._url, headers=self._headers, json=payload)
         except httpx.HTTPError as exc:
-            log.error("LLM request failed: %s", exc)
-            raise LLMError(f"LLM request failed: {exc}") from exc
+            log.error("LLM request failed: %s %s", type(exc).__name__, exc)
+            slow = isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout))
+            raise LLMError(f"LLM request failed: {type(exc).__name__} {exc}",
+                           unreachable=f"等了 {self.cfg.timeout} 秒没有回答" if slow else "网络不通, 或者地址填错了",
+                           ) from exc
 
         elapsed_ms = (time.time() - started) * 1000
         if resp.status_code >= 400:
             log.error("LLM HTTP %d after %.0fms: %s", resp.status_code, elapsed_ms, resp.text[:500])
-            if pin_tool:
+            if resp.status_code in (400, 422) and "enable_thinking" in payload:
+                _refuses_no_thinking.add((self.cfg.base_url, self.cfg.model))
+                log.warning("%s 不认关思考的参数, 去掉重试, 以后不再带", self.cfg.model)
+                return await self.chat(messages, tools=tools, force_json=force_json,
+                                       force_tool=force_tool, max_tokens=max_tokens)
+            if pin_tool and resp.status_code not in (401, 402, 403, 429):
                 # 钉死工具是个优化, 不该成为单点故障: 有些网关/模型组合直接拒掉这种请求
                 # (实测会返回 404 HTML)。退回 auto 再打一次, 别让整条语音链路挂在这。
                 log.warning("LLM 拒绝了钉死工具的请求, 退回 tool_choice=auto 重试")
                 return await self.chat(messages, tools=tools, force_json=force_json,
                                        force_tool="", max_tokens=max_tokens)
-            raise LLMError(f"LLM HTTP {resp.status_code}: {resp.text[:500]}")
+            raise LLMError(f"LLM HTTP {resp.status_code}: {resp.text[:500]}",
+                           unreachable=_HTTP_WHY.get(resp.status_code) or (
+                               "模型服务出错了" if resp.status_code >= 500 else "请求被拒绝了"))
 
         try:
             data = resp.json()
         except ValueError as exc:
-            raise LLMError(f"LLM 返回的不是 JSON: {resp.text[:300]}") from exc
+            raise LLMError(f"LLM 返回的不是 JSON: {resp.text[:300]}", unreachable="地址不对, 对面不是模型服务") from exc
         usage = data.get("usage") or {}
         budget = self._effective_max_tokens(max_tokens)
         if self._is_anthropic:
@@ -254,7 +309,8 @@ class LLMClient:
                 max_tokens=budget,
             )
 
-        content = message.get("content") or ""
+        # 有的服务商把思考过程混在正文里, 里面打草稿的 JSON 不是答案。
+        content = re.sub(r"<think>.*?</think>", "", message.get("content") or "", flags=re.S).strip()
         tool_calls_norm = []
 
         for tc in message.get("tool_calls") or []:

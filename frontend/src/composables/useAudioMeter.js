@@ -1,6 +1,20 @@
-// Opens a microphone stream and exposes per-frame frequency bars + RMS level.
-// Used purely for visualization (the SpeechRecognition API doesn't expose audio).
+// 打开麦克风。一份流两样用处: 随声音跳的音量条 (levels, 只为了看), 和 tap() 里一块块的原始录音 (送去认字)。
+// 听写也得用这一份: iPad 上同时开两次麦克风, 先开的那份会变成没声音。
 import { ref, onBeforeUnmount } from 'vue'
+
+// 在音频线程里攒够 1024 个采样 (约 20 毫秒) 交出来一次。放成一段文本, 就不用另外下载一个文件。
+const TAP = `registerProcessor('tap', class extends AudioWorkletProcessor {
+  constructor() { super(); this.held = new Float32Array(1024); this.n = 0; this.port.onmessage = () => { this.over = true } }
+  process([[x]]) {
+    for (let i = 0; x && i < x.length; i++) {
+      this.held[this.n++] = x[i]
+      if (this.n === this.held.length) { this.port.postMessage(this.held); this.n = 0 }
+    }
+    return !this.over
+  }
+})`
+let tapUrl = ''
+const CODES = { NotAllowedError: 'not-allowed', SecurityError: 'not-allowed', NotFoundError: 'audio-capture', NotReadableError: 'audio-busy' }
 
 export function useAudioMeter({ bars = 32 } = {}) {
   const active = ref(false)
@@ -10,12 +24,17 @@ export function useAudioMeter({ bars = 32 } = {}) {
 
   let stream = null
   let ctx = null
+  let source = null
   let analyser = null
+  let tapReady = null
   let raf = 0
   let resumeListener = null
+  let turn = 0          // 等授权的那几秒里可能已经按了停, 回来时对不上号就把麦克风还回去
 
   async function start() {
     if (active.value) return
+    stop()              // 上一次还在等授权的, 作废
+    const mine = turn
     error.value = ''
     const Ctor = window.AudioContext || window.webkitAudioContext
     if (!Ctor) { error.value = '浏览器不支持 AudioContext'; return }
@@ -24,8 +43,11 @@ export function useAudioMeter({ bars = 32 } = {}) {
     // frame, so we must resume() right after construction — before any await.
     ctx = new Ctor()
     try { ctx.resume() } catch {}
+    tapUrl ||= URL.createObjectURL(new Blob([TAP], { type: 'text/javascript' }))
+    tapReady = ctx.audioWorklet ? ctx.audioWorklet.addModule(tapUrl).then(() => true, () => false) : Promise.resolve(false)
+    let opened
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
+      opened = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: false,
           noiseSuppression: false,
@@ -35,16 +57,17 @@ export function useAudioMeter({ bars = 32 } = {}) {
     } catch (e) {
       // Fall back to plain `audio: true` — older iOS rejects detailed constraints.
       try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+        opened = await navigator.mediaDevices.getUserMedia({ audio: true })
       } catch (e2) {
-        error.value = String(e2.message || e2)
-        try { ctx.close() } catch {}
-        ctx = null
+        if (mine === turn) { error.value = CODES[e2.name] || String(e2.message || e2); stop() }
         return
       }
     }
+    if (mine !== turn) { opened.getTracks().forEach((t) => t.stop()); return }
+    stream = opened
     // Defensive second resume — some iOS versions need both pre- and post-await.
     if (ctx.state === 'suspended') { try { await ctx.resume() } catch {} }
+    if (mine !== turn) return
 
     // iOS occasionally suspends the AudioContext when SpeechRecognition or
     // SpeechSynthesis grab the audio session. Hook a global touch listener that
@@ -57,11 +80,11 @@ export function useAudioMeter({ bars = 32 } = {}) {
     window.addEventListener('click', resumeListener, { passive: true })
     document.addEventListener('visibilitychange', resumeListener)
 
-    const src = ctx.createMediaStreamSource(stream)
+    source = ctx.createMediaStreamSource(stream)
     analyser = ctx.createAnalyser()
     analyser.fftSize = 512
     analyser.smoothingTimeConstant = 0.7
-    src.connect(analyser)
+    source.connect(analyser)
     const buf = new Uint8Array(analyser.frequencyBinCount)
     const timeBuf = new Uint8Array(analyser.fftSize)
     active.value = true
@@ -97,7 +120,31 @@ export function useAudioMeter({ bars = 32 } = {}) {
     raf = requestAnimationFrame(tick)
   }
 
+  // 把录音一块块交给 onBlock, 返回 { rate, stop }。先要 start() 成功。
+  async function tap(onBlock) {
+    const worklet = await tapReady
+    let node
+    if (worklet) {
+      node = new AudioWorkletNode(ctx, 'tap')
+      node.port.onmessage = (e) => onBlock(e.data)
+    } else {
+      node = ctx.createScriptProcessor(2048, 1, 1)
+      node.onaudioprocess = (e) => onBlock(e.inputBuffer.getChannelData(0).slice())
+    }
+    const from = source
+    from.connect(node)
+    node.connect(ctx.destination)     // 不接到出口, 有的浏览器就不给它送声音; 它什么也不放出来
+    return {
+      rate: ctx.sampleRate,
+      stop() {
+        if (worklet) { node.port.onmessage = null; node.port.postMessage('stop') } else node.onaudioprocess = null
+        try { from.disconnect(node); node.disconnect() } catch {}
+      },
+    }
+  }
+
   function stop() {
+    turn++
     active.value = false
     if (raf) cancelAnimationFrame(raf)
     raf = 0
@@ -108,7 +155,7 @@ export function useAudioMeter({ bars = 32 } = {}) {
       resumeListener = null
     }
     if (analyser) { try { analyser.disconnect() } catch {}; analyser = null }
-    if (ctx) { try { ctx.close() } catch {}; ctx = null }
+    if (ctx) { try { ctx.close() } catch {}; ctx = source = null }
     if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null }
     levels.value = new Array(bars).fill(0)
     rms.value = 0
@@ -116,5 +163,5 @@ export function useAudioMeter({ bars = 32 } = {}) {
 
   onBeforeUnmount(stop)
 
-  return { active, error, levels, rms, start, stop }
+  return { active, error, levels, rms, start, stop, tap }
 }

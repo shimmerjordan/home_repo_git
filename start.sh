@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # 启动 / 重启所有服务. 用法:
 #   ./start.sh              # 启动 (后台)
-#   ./start.sh --whisper    # 同时启动本地 Whisper STT 服务
+#   ./start.sh --whisper    # 另外起一个 Whisper (本机识别用不了时才需要)
 #   ./start.sh --logs       # 启动后跟随日志
 #   ./start.sh stop         # 停止
 #   ./start.sh restart      # 重启
 #   APP_PORT=9443 ./start.sh    # 自定义 HTTPS 端口
 #   HTTP_PORT=8090 ./start.sh   # 自定义 HTTP 端口
+#   PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple ./start.sh   # 构建时换 pip 源
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -35,6 +36,11 @@ mkdir -p data data/certs
 # 探测本机所有 IPv4, 写进服务器证书 SAN (让 iPad 用 https://<局域网IP> 时证书匹配)。
 # 可手动覆盖: LAN_IP="192.168.1.50 10.0.0.2" ./start.sh
 export LAN_IP="${LAN_IP:-$(hostname -I 2>/dev/null || true)}"
+
+# up --build 不收构建参数, 要换 pip 源就先单独构建一次, 后面的 up 直接用缓存。
+if [ -n "${PIP_INDEX_URL:-}" ]; then
+  docker compose build --build-arg PIP_INDEX_URL="$PIP_INDEX_URL" app
+fi
 
 if [ ${#PROFILES[@]} -gt 0 ]; then
   docker compose "${PROFILES[@]}" "${CMD[@]}"

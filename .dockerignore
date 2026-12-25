@@ -19,3 +19,6 @@ frontend/dist
 .github
 backend/tests
 backend/eval
+# 前端单测、画家具缩略图的脚本 (图已经画好放在 public/furniture 里)
+frontend/test
+frontend/scripts

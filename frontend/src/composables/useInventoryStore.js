@@ -13,6 +13,8 @@ import { api } from '../api'
 
 const items = ref([])
 const locations = ref([])
+// 每次失效加一, App 把它当 refreshKey 发给各个页面。
+const revision = ref(0)
 let itemsFresh = false
 let locationsFresh = false
 let itemsInflight = null
@@ -73,8 +75,9 @@ function invalidate() {
   locationsFresh = false
   itemsInflight = null
   locationsInflight = null
+  revision.value += 1
 }
 
 export function useInventoryStore() {
-  return { items, locations, activeItems, loadItems, loadLocations, loadAll, invalidate }
+  return { items, locations, activeItems, revision, loadItems, loadLocations, loadAll, invalidate }
 }

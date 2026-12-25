@@ -30,6 +30,7 @@ services:
       - ./data:/app/data
 
   whisper:
+    # 可选。语音识别的模型已经在上面那个镜像里, 不起它也能用; 本机识别用不了时才需要。
     image: onerahmet/openai-whisper-asr-webservice:latest
     container_name: storage-whisper
     restart: unless-stopped

@@ -1,17 +1,21 @@
 // In dev (vite) we go through the /api proxy. In prod (nginx) /api is reverse-proxied to backend.
 const BASE = ''
 
+// 报错统一成 "409 Conflict: 响应内容", 给人看之前由 useToast 的 reason() 取出那句话
+async function send(path, opts) {
+  const res = await fetch(BASE + path, opts)
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}: ${await res.text().catch(() => '')}`)
+  return res
+}
 async function request(path, opts = {}) {
-  const res = await fetch(BASE + path, {
-    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-    ...opts,
-  })
-  if (!res.ok) {
-    const text = await res.text().catch(() => '')
-    throw new Error(`${res.status} ${res.statusText}: ${text}`)
-  }
-  if (res.status === 204) return null
-  return res.json()
+  const res = await send(path, { headers: { 'Content-Type': 'application/json' }, ...opts })
+  return res.status === 204 ? null : res.json()
+}
+// 传文件的走表单, Content-Type 由浏览器自己带上分隔符
+async function upload(path, fields) {
+  const body = new FormData()
+  for (const [k, v] of Object.entries(fields)) body.append(k, ...[v].flat())
+  return (await send(path, { method: 'POST', body })).json()
 }
 
 // 过滤掉 undefined / null / '' 再拼 query string —— 三个列表接口共用。
@@ -23,7 +27,6 @@ function qs(params = {}) {
 }
 
 export const api = {
-  health: () => request('/api/health'),
 
   // items
   listItems: (params = {}) => request(`/api/items${qs(params)}`),
@@ -33,19 +36,22 @@ export const api = {
   deleteItem: (id) => request(`/api/items/${id}`, { method: 'DELETE' }),
   exportItemsUrl: () => '/api/items/export.csv',
   importTemplateUrl: () => '/api/items/import-template.csv',
-  importItems: async (file, mode = 'upsert') => {
-    const fd = new FormData()
-    fd.append('file', file)
-    const res = await fetch(`/api/items/import?mode=${mode}`, { method: 'POST', body: fd })
-    if (!res.ok) throw new Error(await res.text())
-    return res.json()
-  },
+  // dryRun 只回要改什么, 不写库; clearEmpty: 表格里空着的格子也照着清空
+  importItems: (file, { mode = 'upsert', clearEmpty = false, dryRun = false } = {}) =>
+    upload(`/api/items/import?mode=${mode}&clear_empty=${clearEmpty}&dry_run=${dryRun}`, { file }),
   recordTx: (id, data) =>
     request(`/api/items/${id}/transactions`, { method: 'POST', body: JSON.stringify(data) }),
-  recentTx: (limit = 50, offset = 0) => request(`/api/transactions?limit=${limit}&offset=${offset}`),
   pendingReturns: () => request('/api/transactions/pending-returns'),
   depletedItems: () => request('/api/items/depleted'),
   searchTx: (params = {}) => request(`/api/transactions${qs(params)}`),
+
+  // 自动补全: 分类、别名、标签
+  enrichStatus: () => request('/api/enrich'),
+  enrichRun: () => request('/api/enrich/run', { method: 'POST' }),
+  enrichHistory: (limit = 200) => request(`/api/enrich/history?limit=${limit}`),
+  enrichUndo: (batch, itemId = null) =>
+    request('/api/enrich/undo', { method: 'POST', body: JSON.stringify({ batch, item_id: itemId }) }),
+  enrichSuggest: (data) => request('/api/enrich/suggest', { method: 'POST', body: JSON.stringify(data) }),
 
   // audit
   listAudit: (params = {}) => request(`/api/audit${qs(params)}`),
@@ -82,22 +88,20 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ text, context }),
     }),
-  // 只出"待确认方案", 一个字都不落库。后端还会再看一次 voice.confirm_before_apply,
-  // 关掉的话即使传了 plan_only 也会走直接执行 —— 开关的最终裁决权在服务端。
-  voicePlan: (text) =>
+  // 网页问一句话走这里: 要改数据的先回一份待确认方案。设置里关了逐条确认的由后端直接执行,
+  // 但要人拿主意的 (没认准是哪件、位置重名或没登记、库里没有、删除) 仍然回方案。
+  // extra.force_ai: 本地就能答的也交给模型重新想一遍。
+  voicePlan: (text, extra = {}) =>
     request('/api/voice/intent', {
       method: 'POST',
-      body: JSON.stringify({ text, context: { plan_only: true } }),
+      body: JSON.stringify({ text, context: { plan_only: true, ...extra } }),
     }),
   voiceApply: (body) =>
     request('/api/voice/apply', { method: 'POST', body: JSON.stringify(body) }),
-  transcribe: async (blob) => {
-    const fd = new FormData()
-    fd.append('audio', blob, 'rec.webm')
-    const res = await fetch('/api/voice/transcribe', { method: 'POST', body: fd })
-    if (!res.ok) throw new Error(await res.text())
-    return res.json()
-  },
+  // 听写。warm: 顺便让服务端把模型先加载好; partial: 话还没说完, 只为了显示字幕
+  sttStatus: (warm = false) => request(`/api/voice/stt${warm ? '?warm=1' : ''}`),
+  transcribe: (blob, partial = false) => upload(`/api/voice/transcribe${partial ? '?partial=1' : ''}`, { audio: [blob, 'rec.wav'] }),
+  fixHeard: (text) => request('/api/voice/heard', { method: 'POST', body: JSON.stringify({ text }) }),
 
   // settings
   getSettings: () => request('/api/settings'),
@@ -113,20 +117,14 @@ export const api = {
   runBackup: (components = null) =>
     request('/api/backup/run', { method: 'POST', body: JSON.stringify({ components }) }),
   listBackups: () => request('/api/backup/list'),
-  downloadBackupUrl: (name) => `/api/backup/download/${encodeURIComponent(name)}`,
+  downloadBackup: async (name) => (await send(`/api/backup/download/${encodeURIComponent(name)}`)).blob(),
   deleteBackup: (name) => request(`/api/backup/${encodeURIComponent(name)}`, { method: 'DELETE' }),
-  restoreBackup: (name, targets, passphrase = '') =>
+  // dryRun 只看备份里有什么, 什么都不动
+  restoreBackup: (name, targets, passphrase = '', dryRun = false) =>
     request('/api/backup/restore', {
       method: 'POST',
-      body: JSON.stringify({ name, targets, passphrase }),
+      body: JSON.stringify({ name, targets, passphrase, dry_run: dryRun }),
     }),
-  restoreBackupUpload: async (file, targets, passphrase = '') => {
-    const fd = new FormData()
-    fd.append('file', file)
-    fd.append('passphrase', passphrase)
-    fd.append('targets', (targets || []).join(','))
-    const res = await fetch('/api/backup/restore-upload', { method: 'POST', body: fd })
-    if (!res.ok) throw new Error(await res.text())
-    return res.json()
-  },
+  restoreBackupUpload: (file, targets, passphrase = '', dryRun = false) =>
+    upload('/api/backup/restore-upload', { file, passphrase, targets: (targets || []).join(','), dry_run: dryRun }),
 }

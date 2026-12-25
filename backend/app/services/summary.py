@@ -19,11 +19,6 @@ PER_SEGMENT_LIMIT = 6
 MAX_SEGMENT_CANDIDATES = 40
 # 库存为 0 的物品最多列几件 (只为让"再买了两瓶水"能命中已有档案而不是又建一行)。
 MAX_DEPLETED = 15
-# When a need/question keyword is detected (e.g. "我发烧了", "有什么药吗") we widen the
-# context to ALL items (capped) so the LLM can reason semantically over the catalogue.
-NEED_KEYWORDS = ("需要", "有什么", "怎么", "推荐", "应该", "可以用", "可以吃", "可以治", "解决", "对付", "缓解", "舒缓", "止")
-QUESTION_HINTS = ("吗", "?", "？", "呢")
-ALL_ITEMS_CAP = 80
 
 
 # 把"我用完了一瓶洗手液, 拿了螺丝刀和卷尺, 顺便把两个充电器放回书桌1"切成若干片段。
@@ -75,23 +70,14 @@ def _segmented_candidates(db: Session, query: str, whole_limit: int) -> list[mod
     return merged
 
 
-def _looks_like_need(text: str) -> bool:
-    if not text:
-        return False
-    if any(k in text for k in NEED_KEYWORDS):
-        return True
-    # Question that's not "在哪/哪里" (those are clearly lookups).
-    if any(h in text for h in QUESTION_HINTS) and not ("在哪" in text or "哪里" in text):
-        return True
-    return False
-
-
 def build_summary(db: Session, query: str, *, fast_mode: bool = False) -> dict:
-    """Return a structured summary string for the LLM."""
+    """Return a structured summary string for the LLM.
+
+    只含跟这句话沾边的记录。要看全部库存的"说处境 → 推荐"走 llm/needs.py。
+    """
     prefilter_cap = 12 if fast_mode else MAX_PREFILTER
     # 整句 + 逐片段检索, 保证多物品语句里每个物品都有候选进 prompt。
     candidates = _segmented_candidates(db, query, prefilter_cap)
-    need_mode = _looks_like_need(query)
 
     # Overview: category histogram + total counts. Depleted items (quantity=0)
     # are EXCLUDED — they're in the "待补充" list and shouldn't be suggested as
@@ -155,18 +141,6 @@ def build_summary(db: Session, query: str, *, fast_mode: bool = False) -> dict:
                 f"位置={location_path(it.location) if it.location else '未指定'!r}"
             )
 
-    if need_mode:
-        # Full catalogue (capped) so the LLM can semantically pick relevant items for needs
-        # like "我发烧了有什么药" — keyword search alone misses these.
-        lines.append("")
-        lines.append(f"完整库存清单 (最多 {ALL_ITEMS_CAP} 件, 用于需求推荐):")
-        cand_ids = {it.id for it in candidates}
-        extras = [it for it in all_items if it.id not in cand_ids][: ALL_ITEMS_CAP - len(candidates)]
-        for it in candidates + extras:
-            lines.append(
-                f"  - id={it.id} 名={it.name} 类={it.category or '-'} 量={it.quantity} "
-                f"位={location_path(it.location) if it.location else '-'}"
-            )
     if recent_tx and not fast_mode:
         lines.append("")
         lines.append("近期记录:")

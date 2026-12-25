@@ -21,3 +21,6 @@ websockets==16.0
 # only the corresponding capability is unavailable (see services/backup.py).
 webdav4==0.10.0
 cryptography==43.0.1
+# 本机听写 (services/stt.py) 和按读音纠错 (services/heard.py)。都是可选的: 装不上时退回 Whisper 或浏览器自带的识别。
+sherpa-onnx==2.0.4
+pypinyin==0.56.0

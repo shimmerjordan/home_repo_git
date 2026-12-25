@@ -48,18 +48,17 @@
 
 ## 4. 在本服务的 "设置" 页填配置
 
-- 打开 `https://<NAS-IP>:8443/#tab=settings`
-- 找到 **🪶 飞书机器人 (Stream Mode)** 卡片
-- 勾选 "启用飞书长连接"
+- 打开 设置 → 群机器人 → 飞书
+- 勾选 "启用"
 - 填 **App ID**,粘 **App Secret**
 - 可选填白名单 (`chat_id` 是 `oc_xxx`,`open_id` 是 `ou_xxx`,一行一个)
 - 保存
 
-后端 `services/feishu.py` 的 **supervisor 任务每 5s 轮询配置**,检测到 enabled 翻转或凭证变化就重启 WebSocket 线程。**无需重启服务**。
+保存后后端 `services/feishu.py` 的 supervisor 任务会立刻醒来核对配置,启用状态或凭证变了就重启 WebSocket 线程。**无需重启服务**。
 
 ## 5. 拿 chat_id / open_id (做白名单用)
 
-把机器人加到群里随便发一句 → 看后端日志 (诊断页 → "服务端" 来源):
+把机器人加到群里随便发一句 → 看后端日志 (设置 → 诊断,日志来源选"服务端"):
 
 ```
 [INFO] feishu from=ou_abc123... chat=oc_def456... text='...'
@@ -77,7 +76,8 @@
 @小库 我发烧了家里有什么药
 ```
 
-回复用 `text` 消息类型,带 Markdown 风格 `*` 高亮和 `_斜体_`。要更花哨可以改 [`services/feishu.py:_send_text`](../../backend/app/services/feishu.py) 用 `msg_type="post"` 或 `"interactive"` 发卡片。
+回复是纯文本(`text` 消息类型)。什么时候直接做、什么时候先问一句,见 [通用行为](README.md#通用行为)。
+要更花哨可以改 [`services/feishu.py:_send_text`](../../backend/app/services/feishu.py) 用 `msg_type="post"` 或 `"interactive"` 发卡片。
 
 ## 工作原理
 
@@ -91,12 +91,11 @@ FastAPI startup
                   └─ lark.ws.Client(..., auto_reconnect=False).start()   # 阻塞
                      └─ event_handler.register_p2_im_message_receive_v1(_handle_message_event)
                          └─ 收到消息 → asyncio.run_coroutine_threadsafe(_handle_async, main_loop)
-                             ├─ parse_intent (LLM)
-                             ├─ execute_intent (DB)
+                             ├─ botflow.handle_bot_message   # 理解 → 判断风险 → 执行, 或先问一句
                              └─ _send_text (lark.im.v1.message.create)
 ```
 
-主线程是 FastAPI 的 asyncio 事件循环。lark 的 WebSocket 客户端 `client.start()` 是**阻塞**的所以放线程里;它收到消息后通过 `run_coroutine_threadsafe` 把工作甩回主循环用 async `parse_intent`,结果回流到线程后调同步的 SDK 发回复。
+主线程是 FastAPI 的 asyncio 事件循环。lark 的 WebSocket 客户端 `client.start()` 是**阻塞**的所以放线程里;它收到消息后通过 `run_coroutine_threadsafe` 把工作甩回主循环处理(要等 LLM,是 async 的),算好回复后再放进线程里调同步的 SDK 发出去。
 
 ### 为什么重连不交给 lark 自己做
 

@@ -1,503 +1,527 @@
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue'
+// 空间页: 3D 和平面图看的是同一份数据, 旁边一栏跟着点中的东西走 —— 没选时是位置列表,
+// 选中位置就列出里面的东西, 选中物品就能直接取放。
+// 平时只能看; 点了"调整布局"才能拖, 免得在平板上一碰就把柜子挪走。调整的时候旁边这一栏是家具目录
+// 或者选中那件的属性, 改一样存一样, 靠撤销反悔。
+// 全屏时画面铺满, 这一栏浮在画面上, 没有要看的就收起来。
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { resolveLayout } from '../composables/autoLayout'
+import { DRAFT, copyOf, holds, newPiece } from '../composables/furnishing'
+import { countItems } from '../composables/places'
+import { useInventoryStore } from '../composables/useInventoryStore'
+import { useLocationEdits } from '../composables/useLocationEdits'
+import { useNav } from '../composables/useNav'
+import { useScenePrefs } from '../composables/useScenePrefs'
+import { fail } from '../composables/useToast'
+import FindBox from './FindBox.vue'
+import FurniturePicker from './FurniturePicker.vue'
+import Icon from './Icon.vue'
+import ItemQuickActions from './ItemQuickActions.vue'
+import LocationForm from './LocationForm.vue'
+import LocationTree from './LocationTree.vue'
+import MoreMenu from './MoreMenu.vue'
 import PlanEditor from './PlanEditor.vue'
 import Scene3D from './Scene3D.vue'
-import LocationTreeNode from './LocationTreeNode.vue'
-import LevelSlotFields from './LevelSlotFields.vue'
-import { catalogFor, autoArrange, effectiveGeometry, isLowEndDevice } from '../composables/sceneLayout'
-import { useEditHistory } from '../composables/useEditHistory'
-import { useInventoryStore } from '../composables/useInventoryStore'
 
 const props = defineProps({ refreshKey: Number })
-const emit = defineEmits(['changed'])
+const store = useInventoryStore()
+const { nav, go, takeTarget } = useNav()
 
+// ---- 数据 ----
 const locations = ref([])
 const items = ref([])
-const selectedId = ref(null)
-const search = ref('')
-const matches = ref([])
-const highlightItemId = ref(null)
-const highlightLocationId = ref(null)
-
-// View state. iPad-friendly: tree is a slide-out drawer, view-mode toggles between
-// 2D / 3D / Split. Default: split only on really wide screens (≥1280px) so iPad
-// landscape (~1180px) starts in single-pane 3D mode and isn't crammed.
-const isWide = ref(typeof window !== 'undefined' && window.innerWidth >= 1280)
-const viewMode = ref(isWide.value ? 'split' : '3d')   // '2d' | '3d' | 'split'
-const treeOpen = ref(false)
-const propsOpen = ref(true)
-
-// 3D quality: persisted per device. Auto-default to "off" on iPad / touch devices
-// so the page opens smoothly; user can switch it on via the ☀/🌙 button in the
-// 3D viewer.
-const LQ_KEY = 'storage.scene3d.lowQuality'
-function loadLowQuality() {
-  try {
-    const raw = localStorage.getItem(LQ_KEY)
-    if (raw === '0' || raw === '1') return raw === '1'
-  } catch {}
-  return isLowEndDevice()
+const ready = ref(false)
+let loaded = null, turn = 0
+function load() {
+  const mine = ++turn
+  loaded = store.loadAll()
+    .then(([locs, its]) => { if (mine === turn) { locations.value = locs; items.value = its; ready.value = true } })
+    .catch((e) => fail('读取失败', e))
 }
-const lowQuality = ref(loadLowQuality())
-watch(lowQuality, (v) => {
-  try { localStorage.setItem(LQ_KEY, v ? '1' : '0') } catch {}
-})
-
-// Per-room "show item markers" toggle. Items are hidden by default to keep the 3D
-// view clean; flip a room ON to see the pink cubes for items in any container
-// inside that room. Persisted as a JSON array of room IDs.
-const SHOWN_ITEMS_KEY = 'storage.scene3d.shownItemRooms'
-function loadShownRooms() {
-  try {
-    const raw = localStorage.getItem(SHOWN_ITEMS_KEY)
-    if (raw) {
-      const arr = JSON.parse(raw)
-      if (Array.isArray(arr)) return arr.map(Number).filter(Number.isFinite)
-    }
-  } catch {}
-  return []
-}
-const shownItemRoomIds = ref(loadShownRooms())
-watch(shownItemRoomIds, (v) => {
-  try { localStorage.setItem(SHOWN_ITEMS_KEY, JSON.stringify(v)) } catch {}
-}, { deep: true })
-
-function toggleShownRoom(roomId, on) {
-  if (!roomId) return
-  const cur = new Set(shownItemRoomIds.value)
-  if (on) cur.add(roomId); else cur.delete(roomId)
-  shownItemRoomIds.value = [...cur]
-}
-
-if (typeof window !== 'undefined') {
-  window.addEventListener('resize', () => {
-    isWide.value = window.innerWidth >= 1280
-  })
-}
-
-const history = useEditHistory()
-
-// ---- Multi-home support ----
-// Homes are top-level Location records with kind='home' (logical groupings; no 3D
-// mesh). The 'activeHomeId' filter scopes both 2D & 3D viewers to one home so e.g.
-// "我家" rooms aren't visually mixed with "老家" rooms. Persisted so reopening the
-// tab returns to the same home.
-const HOME_KEY = 'storage.activeHomeId'
-const activeHomeId = ref(null)
-try {
-  const raw = localStorage.getItem(HOME_KEY)
-  if (raw && raw !== 'null') activeHomeId.value = +raw || null
-} catch {}
-watch(activeHomeId, (v) => { try { localStorage.setItem(HOME_KEY, v == null ? 'null' : String(v)) } catch {} })
-
-const homes = computed(() => locations.value.filter((l) => l.kind === 'home'))
-// When the user has homes but no active selection, pick the first one automatically.
-watch([homes, activeHomeId], ([hs, cur]) => {
-  if (hs.length && (cur == null || !hs.find((h) => h.id === cur))) {
-    activeHomeId.value = hs[0].id
-  }
-  if (!hs.length && cur != null) activeHomeId.value = null
-}, { immediate: true })
-
-async function createHome() {
-  const name = prompt('新的"家"叫什么名字?(例: 我家 / 老家 / 父母家)', homes.value.length ? '老家' : '我家')
-  if (!name?.trim()) return
-  const wasFirst = homes.value.length === 0
-  // Stagger world coords for new homes so children rooms don't pile on (0,0,0).
-  const offset = homes.value.length * 20
-  const created = await applyEdit({
-    kind: 'create',
-    payload: { name: name.trim(), kind: 'home', parent_id: null, geometry: { x: offset, z: 0, w: 0, h: 0, d: 0, color: '#0ea5e9' } },
-  })
-  await load(true)
-  const newHome = created?.id
-    ? locations.value.find((l) => l.id === created.id)
-    : locations.value.find((l) => l.kind === 'home' && l.name === name.trim())
-  if (newHome) activeHomeId.value = newHome.id
-
-  // First home: offer to move existing root-level rooms (legacy data with no
-  // home ancestor) under it — otherwise the new home filter would hide them.
-  if (wasFirst && newHome) {
-    const orphans = locations.value.filter((l) => l.kind === 'room' && !l.parent_id)
-    if (orphans.length && confirm(`把现有的 ${orphans.length} 个房间都放到「${newHome.name}」下吗?`)) {
-      for (const r of orphans) {
-        await applyEdit({ kind: 'update', id: r.id, patch: { parent_id: newHome.id }, before: history.snapshot(r) })
-      }
-      await load(true)
-    }
-  }
-}
-
-async function renameActiveHome() {
-  const cur = homes.value.find((h) => h.id === activeHomeId.value)
-  if (!cur) return
-  const name = prompt('重命名当前家:', cur.name)
-  if (!name?.trim() || name === cur.name) return
-  await applyEdit({ kind: 'update', id: cur.id, patch: { name: name.trim() }, before: history.snapshot(cur) })
-}
-
-const store = useInventoryStore()
-// force=true: 跳过 store 的 fresh 缓存强制真拉一次。applyEdit/doUndo 自己改完
-// 数据后要立刻看到新数据, 不能等 refreshKey 那一轮 (那一轮触发在
-// invalidate() 之后, 时间上晚一步)。
-async function load(force = false) {
-  const [locs, its] = await store.loadAll(force)
-  locations.value = locs.slice()            // 本地可编辑副本: applyEdit / history 直接改这个数组
-  // 从 resolve 出来的数组取, 不读 store.activeItems 快照 —— 理由同 LocationManager.vue: 调
-  // 用方若 force 刷新后没等这次 load() 落地就先 invalidate(), 读快照会拿到刷新前的旧数据。
-  items.value = its.filter((i) => (i.quantity || 0) > 0)
-}
-onMounted(load)
-// 不能直接把 load 传给 watch —— 回调会收到 (newRefreshKey, old, onCleanup),
-// newRefreshKey 会被当成 force 实参。
+load()
 watch(() => props.refreshKey, () => load())
-
-async function applyEdit(action) {
-  const r = await history.applyEdit(action)
-  await load(true)
-  emit('changed')
-  return r
-}
-async function doUndo() {
-  await history.undo()
-  await load(true)
-  emit('changed')
+// 改完等新数据回来再继续, 画面不会先跳回旧样子
+async function reload() {
+  store.invalidate()
+  await nextTick()
+  for (let last; last !== loaded;) { last = loaded; await last }      // 等的时候又来一次, 就接着等那次
 }
 
-const selected = computed(() => locations.value.find((l) => l.id === selectedId.value) || null)
-const selectedCat = computed(() => selected.value ? catalogFor(selected.value.kind) : null)
-const parentLoc = computed(() => {
-  if (!selected.value?.parent_id) return null
-  return locations.value.find((l) => l.id === selected.value.parent_id)
-})
-const parentGeo = computed(() => parentLoc.value ? effectiveGeometry(parentLoc.value) : null)
+const edits = useLocationEdits(locations, items, reload)
+const { lowQuality, openAll, openRoomIds, homes, canPickHome, activeHomeId, pickHome, homeOf, reveal } = useScenePrefs(locations)
+const laidOut = computed(() => resolveLayout(locations.value))
+const counts = computed(() => countItems(locations.value, items.value))
 
-const form = ref({
-  name: '', kind: '', w: 0, h: 0, d: 0, rot: 0, color: '',
-  levelTrio: { levels: 0, level: 0, slot: 0, mount_y_mm: 0 },
-  parent_id: null,
-})
+// ---- 看哪种画面 ----
+const MODES = [['3d', 'cube', '3D'], ['2d', 'space', '平面图'], ['both', 'split', '分屏']]
+const FOLDER = `${import.meta.env.BASE_URL}furniture/`
+const mode = ref('3d')
+try { mode.value = localStorage.getItem('storage.space.mode') || '3d' } catch {}
+watch(mode, (m) => { try { localStorage.setItem('storage.space.mode', m) } catch {} })
+const wide = window.matchMedia('(min-width: 1280px)')
+if (!MODES.some((m) => m[0] === mode.value) || (mode.value === 'both' && !wide.matches)) mode.value = '3d'
+// 第一次用到才建, 之后只是藏起来, 镜头和缩放都还在
+const opened = ref({})
+watch(mode, (m) => { opened.value = { ...opened.value, ...(m !== '2d' && { scene: true }), ...(m !== '3d' && { plan: true }) } }, { immediate: true })
 
-watch(selected, (loc) => {
-  if (!loc) return
-  const g = effectiveGeometry(loc)
-  form.value = {
-    name: loc.name, kind: loc.kind,
-    w: g.w, h: g.h, d: g.d, rot: g.rot, color: g.color,
-    levelTrio: {
-      levels: g.levels || 0,
-      level: g.level || 0,
-      slot: g.slot || 0,
-      mount_y_mm: Math.round((g.y || 0) * 1000),
-    },
-    parent_id: loc.parent_id || null,
+const arranging = ref(false)
+const adding = ref(false)           // 旁边开着家具目录
+const empty = computed(() => ready.value && !locations.value.some((l) => l.kind === 'room'))
+
+// ---- 选中了什么 ----
+const picked = ref(null)            // { kind: 'location' | 'item', id }
+const scene = ref(null), sceneBox = ref(null)
+const plan = ref(null), planBox = ref(null)
+const side = ref(null)
+const item = computed(() => (picked.value?.kind === 'item' ? items.value.find((i) => i.id === picked.value.id) : null))
+const loc = computed(() => (picked.value?.kind === 'location' ? locations.value.find((l) => l.id === picked.value.id) : null))
+const iconOf = (id) => { const l = laidOut.value.find((x) => x.id === id); return l?.shape || l?.kind || 'pin' }
+
+function select(kind, id) {
+  if (id === DRAFT) return
+  if (id != null) adding.value = false            // 点空地只是放下手里这件, 目录还开着
+  if (picked.value?.id !== id || picked.value?.kind !== kind) side.value?.scrollTo({ top: 0 })
+  picked.value = id == null ? null : { kind, id }
+}
+// 从列表或搜索里点的: 除了选中, 还要把画面带过去
+async function show(kind, id) {
+  const at = kind === 'item' ? items.value.find((i) => i.id === id)?.location_id : id
+  if (at) reveal([at])
+  if (arranging.value) {
+    select('location', at ?? null)
+    await nextTick()
+    return at && scene.value?.bringIn(at, true)
   }
+  select(kind, id)
+  if (mode.value === '2d' && kind === 'item') mode.value = '3d'        // 平面图上看不到单件东西
+  await nextTick()
+  if (kind === 'item') scene.value?.focusItem(id)
+  else if (loc.value?.kind === 'home') scene.value?.fitAll()
+  else scene.value?.focusLocation(id)
+}
+// 画面里点的。调整布局时点到柜子里的东西, 也算点中那个柜子
+function pickItem(id) {
+  if (arranging.value) select('location', items.value.find((i) => i.id === id)?.location_id ?? null)
+  else select('item', id)
+}
+function back() { select('location', null); if (!arranging.value) scene.value?.fitAll() }
+
+// 选中位置里的东西, 按放在哪一层、哪个盒子分组
+const inside = computed(() => {
+  if (!loc.value) return []
+  const groups = []
+  const walk = (l, path) => {
+    const here = items.value.filter((i) => i.location_id === l.id)
+    if (here.length) groups.push({ id: l.id, path, items: here })
+    for (const k of locations.value) if (k.parent_id === l.id) walk(k, path ? `${path} / ${k.name}` : k.name)
+  }
+  walk(loc.value, '')
+  return groups
+})
+
+// 别的页面跳过来时指定了要看的东西
+watch(() => nav.target, async (t) => {
+  if (!t || nav.tab !== 'space') return
+  const { itemId, locationId } = takeTarget()
+  await loaded
+  if (itemId) show('item', itemId); else if (locationId) show('location', locationId)
 }, { immediate: true })
 
-// All locations except self + descendants (valid parents).
-const validParents = computed(() => {
-  if (!selected.value) return locations.value
-  const forbidden = new Set([selected.value.id])
-  let added = true
-  while (added) {
-    added = false
-    for (const l of locations.value) {
-      if (l.parent_id != null && forbidden.has(l.parent_id) && !forbidden.has(l.id)) {
-        forbidden.add(l.id); added = true
-      }
-    }
+// ---- 改布局 ----
+async function addRoom() {
+  const made = await edits.addUnder(homes.value.find((h) => h.id === activeHomeId.value) || homes.value[0] || null)
+  if (made && adding.value) room.value = made.id; else if (made) select('location', made.id)
+}
+async function addInside() {
+  const made = await edits.addUnder(loc.value)
+  if (made) show('location', made.id)
+}
+async function drawRoom() {
+  arranging.value = true; mode.value = '2d'; select('location', null)
+  await nextTick()
+  plan.value?.draw('room')
+}
+async function removePicked() { if (await edits.remove(loc.value.id)) select('location', null) }
+function toggleArranging() {
+  arranging.value = !arranging.value
+  if (!arranging.value) { adding.value = false; select('location', null) }
+}
+// 新添的一件: 选中它, 旁边换成它的属性, 画面里看不见就挪过去。closer: 地方是程序找的, 太小看不清就走近
+async function settleIn(made, closer = false) {
+  if (!made) return
+  select('location', made.id)
+  await nextTick()
+  scene.value?.bringIn(made.id, closer)
+}
+const duplicate = async () => { const { id } = loc.value; await settleIn(await edits.create(copyOf(locations.value, id))) }
+
+// ---- 家具目录 ----
+const byId = computed(() => new Map(laidOut.value.map((l) => [l.id, l])))
+function upFrom(id, fits) {
+  for (let l = byId.value.get(id), n = 0; l && n < 50; l = byId.value.get(l.parent_id), n++) if (fits(l)) return l
+  return null
+}
+const rooms = computed(() => locations.value.filter((l) => l.kind === 'room' && (activeHomeId.value == null || homeOf(l.id) === activeHomeId.value)))
+const room = ref(null)              // 往哪间房里添
+const hostId = ref(null)            // 打开目录时选中的那件家具: 小件可以直接放进它里面
+const placing = ref(false)
+// 没说往哪间放, 就先当是家具最多的那间, 一样多就挑大的
+const fullest = () => {
+  const score = ({ id, geometry: g }) => locations.value.filter((l) => l.parent_id === id).length + (g?.w || 0) * (g?.d || 0) / 1000
+  return rooms.value.reduce((a, b) => (a && score(a) >= score(b) ? a : b), null)?.id ?? null
+}
+async function openCatalog() {
+  if (adding.value) { adding.value = false; return }
+  const here = loc.value?.id ?? item.value?.location_id, has = (id) => rooms.value.some((r) => r.id === id)
+  const near = upFrom(here, (l) => l.kind === 'room')?.id ?? (mode.value === '2d' ? null : scene.value?.roomInView())
+  room.value = has(near) ? near : has(room.value) ? room.value : fullest()
+  hostId.value = upFrom(here, (l) => l.kind === 'room' || holds(l, 'box') || holds(l, 'plant'))?.id ?? null
+  if (item.value) select('location', null)
+  arranging.value = adding.value = true
+  await nextTick()
+  if (docked.value && !full.value) side.value?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+}
+async function add(entry, into) {
+  if (placing.value) return
+  placing.value = true
+  try { await settleIn(await edits.create(newPiece(locations.value, entry, into)), true) } finally { placing.value = false }
+}
+
+// 从目录里拖出来: 进画面之前是跟着手指的一张小图。进了 3D 就变成一件真的家具 (还没存, 编号是 DRAFT),
+// 由 3D 那边接着拖; 平面图上一直是这里跟手, 松开才放下。
+const ghost = ref(null)             // { entry, into, x, y, seen: 平面图上已经画着它了 }
+const draft = ref(null)
+let grip = null                     // 是哪根手指
+const HOLDS = [['pointermove', follow], ['pointerup', drop], ['pointercancel', drop]]
+const isOver = (el, ev) => !!el?.contains(document.elementFromPoint(ev.clientX, ev.clientY))
+function carry(entry, into, ev) {
+  grip = ev.pointerId
+  ghost.value = { entry, into, x: ev.clientX, y: ev.clientY, seen: false }
+  for (const [name, fn] of HOLDS) window.addEventListener(name, fn)
+}
+function letGo(landed = false) {
+  ghost.value = null
+  if (!landed) plan.value?.aim(null)
+  for (const [name, fn] of HOLDS) window.removeEventListener(name, fn)
+}
+async function follow(ev) {
+  if (ev.pointerId !== grip) return
+  const { entry, into } = ghost.value
+  if (mode.value !== '2d' && isOver(sceneBox.value, ev)) {
+    letGo()
+    draft.value = { id: DRAFT, full_path: '', ...newPiece(locations.value, entry, into) }
+    await nextTick()
+    if (!scene.value?.carry(DRAFT, ev)) draft.value = null
+    return
   }
-  return locations.value.filter((l) => !forbidden.has(l.id))
+  const seen = mode.value !== '3d' && isOver(planBox.value, ev) && plan.value.aim(entry, ev)
+  if (!seen) plan.value?.aim(null)
+  ghost.value = { entry, into, x: ev.clientX, y: ev.clientY, seen }
+}
+async function drop(ev) {
+  if (ev.pointerId !== grip) return
+  const { entry, seen } = ghost.value, landed = seen && ev.type === 'pointerup'
+  letGo(landed)
+  if (landed) await plan.value.drop(entry, ev)
+}
+// 还没存的那件只给 3D 看。别的先钉在眼下的位置, 不因为多了一件就重新排
+const sceneLocations = computed(() => {
+  const d = draft.value
+  return !d || locations.value.some((l) => l.name === d.name) ? locations.value : [...laidOut.value.map(({ auto, ...l }) => l), d]
+})
+async function arrange(changes, step) {
+  if (changes[0].id !== DRAFT) return edits.arrange(changes, step)
+  const { name, kind } = draft.value, { parent_id, geometry } = changes[0]
+  const made = await edits.create({ name, kind, parent_id, geometry })
+  draft.value = null
+  await settleIn(made)
+  return !!made
+}
+
+// ---- 全屏 ----
+// 画面铺满窗口。用鼠标的设备顺便让浏览器也全屏; 平板不用: Safari 的全屏里往下一滑就退出去了, 没法好好拖东西。
+const full = ref(false)
+const page = document.documentElement
+let native = false                  // 浏览器的全屏是这里打开的, 退出时才由这里关掉
+async function setFull(on) {
+  if (on === full.value) return
+  full.value = on
+  page.classList.toggle('overflow-hidden', on)
+  if (!on) {
+    if (native && document.fullscreenElement) document.exitFullscreen().catch(() => {})
+    native = false
+  } else if (!document.fullscreenElement && page.requestFullscreen && window.matchMedia('(pointer: fine)').matches) {
+    try {
+      await page.requestFullscreen()
+      native = true
+      if (!full.value) return document.exitFullscreen()
+      await navigator.keyboard?.lock?.(['Escape'])          // 让 Esc 先用来放下手里的东西
+    } catch {}
+  }
+}
+// 弹确认框会让浏览器自己退出全屏。画面还铺着, 不跟着收
+const onFullChange = () => { if (!document.fullscreenElement) native = false }
+
+// 旁边这一栏: 够宽就在右边, 不够就在画面下面。全屏时它压着画面, 要告诉画面让开多少
+const roomy = window.matchMedia('(min-width: 1024px)')
+const docked = ref(!roomy.matches)
+const onRoomy = () => { docked.value = !roomy.matches }
+const sideSize = ref([0, 0])
+const sizer = new ResizeObserver(() => { sideSize.value = [side.value?.offsetWidth || 0, side.value?.offsetHeight || 0] })
+const open = computed(() => !full.value || adding.value || !!item.value || !!loc.value)
+const NONE = { right: 0, bottom: 0 }
+const cover = computed(() => {
+  const [w, h] = sideSize.value
+  return !full.value || !open.value || !w ? NONE : docked.value ? { right: 0, bottom: h + 8 } : { right: w + 12, bottom: 0 }
+})
+const inset = (c) => ({ '--side': `${c.right}px`, '--dock': `${c.bottom}px` })
+watch(() => cover.value.bottom, (v) => { if (v) page.style.setProperty('--toast-lift', `${v + 76}px`); else page.style.removeProperty('--toast-lift') })
+// 拖着东西靠近这一栏: 先让开
+const away = ref(false)
+function dodge(ev) {
+  const r = side.value.getBoundingClientRect(), m = 40
+  if (full.value && ev.clientX > r.left - m && ev.clientX < r.right + m && ev.clientY > r.top - m && ev.clientY < r.bottom + m) away.value = true
+}
+function onDrag(on) {
+  away.value = false
+  if (on) window.addEventListener('pointermove', dodge); else window.removeEventListener('pointermove', dodge)
+}
+
+// ---- 键盘 ----
+let awake = true
+function onKey(ev) {
+  if (!awake || ev.target?.closest?.('input, textarea, select, dialog, .menu')) return
+  const key = ev.key.toLowerCase()
+  if (arranging.value && (ev.metaKey || ev.ctrlKey) && !ev.altKey && (key === 'z' || key === 'y')) {
+    ev.preventDefault()
+    if (key === 'y' || ev.shiftKey) edits.redo(); else edits.undo()
+  } else if (ev.key === 'Escape' && ghost.value) { ev.preventDefault(); letGo() }
+  // 画面里还拖着、选着东西的话, Esc 归它用; 都没有才轮到这里
+  else if (ev.key === 'Escape') setTimeout(() => { if (ev.defaultPrevented) return; if (adding.value) adding.value = false; else setFull(false) })
+}
+onMounted(() => {
+  window.addEventListener('keydown', onKey)
+  document.addEventListener('fullscreenchange', onFullChange)
+  roomy.addEventListener?.('change', onRoomy)
+  sizer.observe(side.value)
+})
+onActivated(() => { awake = true })
+onDeactivated(() => { awake = false; letGo(); setFull(false) })
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKey)
+  document.removeEventListener('fullscreenchange', onFullChange)
+  roomy.removeEventListener?.('change', onRoomy)
+  sizer.disconnect(); letGo(); onDrag(false); setFull(false)
+  page.style.removeProperty('--toast-lift')
 })
 
-// Layer-usage warning is now rendered by the shared LevelSlotFields component.
-
-async function applyProps() {
-  if (!selected.value) return
-  const cur = effectiveGeometry(selected.value)
-  const trio = form.value.levelTrio
-  const g = {
-    ...(selected.value.geometry || {}),
-    x: cur.x, z: cur.z,
-    y: ((+trio.mount_y_mm) || 0) / 1000,         // mm → m
-    w: +form.value.w, h: +form.value.h, d: +form.value.d,
-    rot: +form.value.rot, color: form.value.color,
-    levels: +trio.levels || 0,
-    level: +trio.level || 0,
-    slot: +trio.slot || 0,
+// ---- 家 ----
+async function addHome() {
+  const name = prompt('新家叫什么？例如：公司、爸妈家', homes.value.length ? '' : '我家')?.trim()
+  if (!name) return
+  const loose = homes.value.length ? [] : locations.value.filter((l) => l.kind === 'room' && !l.parent_id)
+  const made = await edits.create({ name, kind: 'home', parent_id: null })
+  if (!made) return
+  if (loose.length && confirm(`把现有的 ${loose.length} 个房间都放进「${name}」？`)) {
+    await edits.batch(`把房间放进「${name}」`, loose.map((l) => ({ id: l.id, patch: { parent_id: made.id } })))
   }
-  const patch = { geometry: g }
-  if (form.value.name && form.value.name !== selected.value.name) patch.name = form.value.name
-  if ((form.value.parent_id || null) !== (selected.value.parent_id || null)) {
-    patch.parent_id = form.value.parent_id || null
-  }
-  await applyEdit({ kind: 'update', id: selected.value.id, patch, before: history.snapshot(selected.value) })
+  pickHome(made.id)
 }
-
-function copySelectedUuid() {
-  if (!selected.value?.uuid) return
-  try { navigator.clipboard.writeText(selected.value.uuid) } catch {}
+const currentHome = computed(() => homes.value.find((h) => h.id === activeHomeId.value) || (homes.value.length === 1 ? homes.value[0] : null))
+function renameHome() {
+  const name = prompt('改成什么名字？', currentHome.value.name)?.trim()
+  if (name && name !== currentHome.value.name) edits.update(currentHome.value.id, { name })
 }
-
-async function autoArrangeAll() {
-  if (!confirm('对所有未布局的节点应用默认网格布局?')) return
-  const updates = autoArrange(locations.value)
-  for (const u of updates) {
-    const loc = locations.value.find((l) => l.id === u.id)
-    await applyEdit({ kind: 'update', id: u.id, patch: { geometry: u.geometry }, before: history.snapshot(loc) })
-  }
-}
-
-async function on3DTransformEnd({ id, geometry, parent_id }) {
-  const loc = locations.value.find((l) => l.id === id)
-  if (!loc) return
-  const patch = { geometry }
-  if (parent_id !== undefined) patch.parent_id = parent_id
-  await applyEdit({ kind: 'update', id, patch, before: history.snapshot(loc) })
-}
-
-// (slot reordering is now done by editing the slot number directly in LevelSlotFields)
-
-function runSearch() {
-  if (!search.value.trim()) { matches.value = []; return }
-  const q = search.value.trim().toLowerCase()
-  const itemMatch = items.value.filter((i) => {
-    const hay = (i.name + ' ' + (i.aliases || '') + ' ' + (i.category || '')).toLowerCase()
-    return hay.includes(q)
-  })
-  const locMatch = locations.value.filter((l) =>
-    l.name.toLowerCase().includes(q) || (l.full_path || '').toLowerCase().includes(q)
-  )
-  matches.value = [
-    ...itemMatch.slice(0, 12).map((i) => ({ kind: 'item', id: i.id, name: i.name, sub: i.location_path || '未指定' })),
-    ...locMatch.slice(0, 8).map((l) => ({ kind: 'loc', id: l.id, name: l.name, sub: l.full_path })),
-  ]
-}
-watch(search, runSearch)
-
-function pickMatch(m) {
-  if (m.kind === 'item') {
-    highlightItemId.value = null
-    setTimeout(() => (highlightItemId.value = m.id), 30)
-  } else {
-    highlightLocationId.value = null
-    setTimeout(() => (highlightLocationId.value = m.id), 30)
-    selectedId.value = m.id
-  }
-}
-
-// (level field visibility is owned by LevelSlotFields)
-
-const itemCountByLoc = computed(() => {
-  const direct = {}
-  for (const it of items.value) if (it.location_id) direct[it.location_id] = (direct[it.location_id] || 0) + 1
-  const childrenOf = new Map()
-  for (const l of locations.value) {
-    const k = l.parent_id || 0
-    if (!childrenOf.has(k)) childrenOf.set(k, [])
-    childrenOf.get(k).push(l.id)
-  }
-  function sum(id) { let s = direct[id] || 0; for (const c of childrenOf.get(id) || []) s += sum(c); return s }
-  const out = {}
-  for (const l of locations.value) out[l.id] = sum(l.id)
-  return out
-})
-
-const locationTree = computed(() => {
-  const byId = new Map()
-  for (const l of locations.value) byId.set(l.id, { ...l, children: [] })
-  const roots = []
-  for (const node of byId.values()) {
-    if (node.parent_id && byId.has(node.parent_id)) byId.get(node.parent_id).children.push(node)
-    else roots.push(node)
-  }
-  const sortRec = (nodes) => {
-    nodes.sort((a, b) => {
-      const sa = +a.geometry?.slot || 0, sb = +b.geometry?.slot || 0
-      if (sa && sb) return sa - sb
-      return a.name.localeCompare(b.name, 'zh')
-    })
-    nodes.forEach((n) => sortRec(n.children))
-  }
-  sortRec(roots)
-  return roots
-})
-
-function selectFromTree(id) {
-  selectedId.value = id
-  if (!isWide.value) treeOpen.value = false
-}
+const rearrange = () => edits.rearrange(locations.value.filter((l) => activeHomeId.value == null || homeOf(l.id) === activeHomeId.value).map((l) => l.id))
 </script>
 
 <template>
-  <div class="space-y-2">
-    <!-- Top bar -->
-    <div class="card p-2 flex flex-wrap gap-2 items-center">
-      <!-- Home selector: scopes the 2D/3D viewer to one home. "+" creates a new
-           one (我家 / 老家 / 父母家). "✎" renames the current home. -->
-      <div class="flex items-center gap-1">
-        <span class="text-xs text-slate-500">🏡</span>
-        <select v-if="homes.length" v-model="activeHomeId" class="input text-sm py-1 min-w-[7rem]">
-          <option v-for="h in homes" :key="h.id" :value="h.id">{{ h.name }}</option>
-        </select>
-        <span v-else class="text-xs text-slate-400 italic">(还没有家)</span>
-        <button class="btn btn-secondary text-xs" @click="createHome" title="新建一个家(如:老家、父母家)">+</button>
-        <button v-if="activeHomeId" class="btn btn-secondary text-xs" @click="renameActiveHome" title="重命名当前家">✎</button>
-      </div>
-      <input v-model="search" class="input flex-1 min-w-[160px]" placeholder="🔎 搜索物品或位置" />
-      <div class="flex gap-1">
-        <button class="btn btn-secondary text-xs" :disabled="!history.canUndo()"
-                :title="history.canUndo() ? '撤销: ' + history.undoLabel() : '无可撤销操作'"
-                @click="doUndo">↶ <span class="hidden sm:inline">撤销</span></button>
-        <button class="btn btn-secondary text-xs" @click="autoArrangeAll" title="给未布局节点自动排版">
-          ⚙ <span class="hidden sm:inline">自动布局</span></button>
-        <button class="btn btn-secondary text-xs" :class="{'!bg-slate-900 !text-white': treeOpen}"
-                @click="treeOpen = !treeOpen" title="结构树">
-          🗂 <span class="hidden sm:inline">树</span></button>
-      </div>
-      <!-- View mode toggle -->
-      <div class="ml-auto flex bg-slate-100 rounded-lg p-0.5 text-xs">
-        <button :class="['px-3 py-1 rounded-md', viewMode === '2d' && 'bg-white shadow-sm font-medium']"
-                @click="viewMode = '2d'">2D</button>
-        <button :class="['px-3 py-1 rounded-md', viewMode === '3d' && 'bg-white shadow-sm font-medium']"
-                @click="viewMode = '3d'">3D</button>
-        <button :class="['px-3 py-1 rounded-md', viewMode === 'split' && 'bg-white shadow-sm font-medium']"
-                @click="viewMode = 'split'" title="分屏">⟷</button>
-      </div>
-    </div>
-
-    <!-- Search results dropdown -->
-    <div v-if="matches.length" class="card p-1 max-h-40 overflow-auto">
-      <ul class="text-sm divide-y divide-slate-100">
-        <li v-for="m in matches" :key="m.kind + m.id"
-            class="px-3 py-1.5 flex justify-between items-center hover:bg-slate-50 cursor-pointer"
-            @click="pickMatch(m)">
-          <span class="truncate min-w-0">
-            <span class="mr-2">{{ m.kind === 'item' ? '📎' : '🗂' }}</span>
-            <span class="font-medium">{{ m.name }}</span>
-            <span class="text-xs text-slate-500 ml-2">{{ m.sub }}</span>
-          </span>
-          <span class="text-xs text-slate-400 flex-shrink-0">推进 →</span>
-        </li>
-      </ul>
-    </div>
-
-    <!-- Main editor area. 'split' uses 2 cols on lg+; otherwise stacks. -->
-    <div :class="[
-        'grid gap-3',
-        viewMode === 'split' ? 'lg:grid-cols-2 grid-cols-1' : 'grid-cols-1'
-      ]">
-      <PlanEditor v-show="viewMode === '2d' || viewMode === 'split'"
-                  :locations="locations" :items="items" :selected-id="selectedId"
-                  :active-home-id="activeHomeId"
-                  :apply-edit="applyEdit" :snapshot="history.snapshot"
-                  @select="selectedId = $event" @changed="load" />
-      <div v-show="viewMode === '3d' || viewMode === 'split'" class="card p-2">
-        <div class="flex items-center justify-between mb-2 px-1 text-xs">
-          <span class="font-medium">3D 预览 / 编辑</span>
-          <span class="text-slate-400 hidden md:inline">点物体选中,gizmo 拖动</span>
+  <div :class="['space', full && 'full']">
+    <div class="bar">
+      <select v-if="canPickHome" class="input !w-auto max-w-[40vw]" :value="activeHomeId ?? ''" aria-label="看哪个家"
+              @change="pickHome($event.target.value ? +$event.target.value : null)">
+        <option v-for="h in homes" :key="h.id" :value="h.id">{{ h.name }}</option>
+        <option value="">全部</option>
+      </select>
+      <FindBox :class="['min-w-[200px] flex-1 lg:max-w-md', full && 'max-sm:hidden']" :items="items" :locations="locations" @pick="show" />
+      <div class="flex flex-wrap items-center gap-2 lg:ml-auto">
+        <div class="seg" role="group" aria-label="看法">
+          <button v-for="[id, icon, text] in MODES" :key="id" type="button" :aria-pressed="mode === id"
+                  :class="id === 'both' && 'max-xl:!hidden'" @click="mode = id"><Icon :name="icon" :size="18" />{{ text }}</button>
         </div>
-        <Scene3D :locations="locations" :items="items"
-                 :highlight-item-id="highlightItemId"
-                 :highlight-location-id="highlightLocationId"
-                 :selected-location-id="selectedId"
-                 :selectable="true" :editable="true"
-                 :low-quality="lowQuality"
-                 :show-items-in-room-ids="shownItemRoomIds"
-                 :active-home-id="activeHomeId"
-                 :height="viewMode === '3d' ? 'clamp(360px, 62vh, 720px)' : 'clamp(320px, 56vh, 640px)'"
-                 @select-location="selectedId = $event"
-                 @select-item="(id) => { highlightItemId = null; setTimeout(() => highlightItemId = id, 30) }"
-                 @update:low-quality="lowQuality = $event"
-                 @transform-end="on3DTransformEnd" />
-      </div>
-    </div>
-
-    <!-- Properties panel: collapsible card -->
-    <div v-if="selected" class="card p-3">
-      <div class="flex items-center justify-between mb-2">
-        <div class="font-semibold flex items-center gap-2 min-w-0">
-          <span class="flex-shrink-0">{{ selectedCat?.icon || '📍' }} {{ selected.name }}</span>
-          <span class="text-xs text-slate-500 font-normal truncate">{{ selected.full_path }}</span>
+        <div v-if="arranging || edits.undoLabel.value || edits.redoLabel.value" class="flex">
+          <button type="button" class="btn btn-ghost btn-icon" :disabled="!edits.undoLabel.value"
+                  :aria-label="`撤销${edits.undoLabel.value}`" :title="edits.undoLabel.value ? `撤销：${edits.undoLabel.value}` : '还没有改动'" @click="edits.undo"><Icon name="undo" /></button>
+          <button type="button" class="btn btn-ghost btn-icon" :disabled="!edits.redoLabel.value"
+                  :aria-label="`重做${edits.redoLabel.value}`" :title="edits.redoLabel.value ? `重做：${edits.redoLabel.value}` : '没有可以重做的'" @click="edits.redo"><Icon name="redo" /></button>
         </div>
-        <button class="text-xs text-slate-400 hover:text-slate-700 flex-shrink-0" @click="propsOpen = !propsOpen">
-          {{ propsOpen ? '收起' : '展开' }}
+        <button type="button" :class="['btn btn-secondary', adding && '!border-indigo-600 !text-indigo-700']" :aria-pressed="adding"
+                :disabled="!rooms.length" :title="ready && !rooms.length ? '先加一个房间' : undefined" @click="openCatalog"><Icon name="plus" />添加家具</button>
+        <button type="button" :class="['btn', arranging ? 'btn-primary' : 'btn-secondary']" :aria-pressed="arranging" @click="toggleArranging">
+          <Icon :name="arranging ? 'check' : 'arrange'" />{{ arranging ? '调整好了' : '调整布局' }}
         </button>
+        <MoreMenu>
+          <label><input v-model="openAll" type="checkbox" />打开所有柜门</label>
+          <label><input v-model="lowQuality" type="checkbox" />省电画质</label>
+          <button type="button" @click="rearrange"><Icon name="arrange" />让家具自动摆放</button>
+          <button v-if="currentHome" type="button" @click="renameHome"><Icon name="edit" />给「{{ currentHome.name }}」改名</button>
+          <button type="button" @click="addHome"><Icon name="home" />新建一个家</button>
+        </MoreMenu>
       </div>
-      <div v-if="propsOpen">
-        <!-- UUID readonly + parent picker -->
-        <div class="grid grid-cols-1 md:grid-cols-7 gap-2 text-sm mb-2">
-          <div class="md:col-span-3">
-            <label class="label">UUID (导入用,只读)</label>
-            <div class="flex gap-1">
-              <input :value="selected.uuid" readonly class="input font-mono text-xs bg-slate-50" />
-              <button class="btn btn-secondary text-xs" @click="copySelectedUuid">📋</button>
+    </div>
+
+    <div class="split">
+      <div :class="['views', mode === 'both' && 'pair']">
+        <div v-if="opened.scene" v-show="mode !== '2d'" ref="sceneBox" class="view" :style="inset(mode === 'both' ? NONE : cover)">
+          <Scene3D ref="scene" height="100%" :locations="sceneLocations" :items="items" :active-home-id="activeHomeId" :low-quality="lowQuality"
+                   :show-items-in-room-ids="openRoomIds" :selectable="arranging" :editable="arranging"
+                   :selected-location-id="arranging ? loc?.id ?? null : null" :cover="mode === 'both' ? NONE : cover"
+                   :arrange="arrange" :keys="mode === '3d'"
+                   @select-location="select('location', $event)" @select-item="pickItem" @duplicate="duplicate" @remove="removePicked"
+                   @drag="onDrag" @cancel="draft = null">
+            <template #tools>
+              <button type="button" class="scene-tool" :aria-pressed="full" :aria-label="full ? '退出全屏' : '全屏'" :title="full ? '退出全屏' : '全屏'" @click="setFull(!full)">
+                <Icon :name="full ? 'shrink' : 'expand'" /><span class="hidden sm:inline">{{ full ? '退出全屏' : '全屏' }}</span>
+              </button>
+            </template>
+          </Scene3D>
+        </div>
+        <div v-if="opened.plan" v-show="mode !== '3d'" ref="planBox" class="view" :style="inset(cover)">
+          <PlanEditor ref="plan" :locations="laidOut" :active-home-id="activeHomeId" :selected-id="loc?.id ?? item?.location_id ?? null"
+                      :edits="edits" :editable="arranging" :cover="cover" @select="select('location', $event)">
+            <template #tools>
+              <button v-if="mode === '2d'" type="button" class="btn btn-secondary btn-icon" :aria-label="full ? '退出全屏' : '全屏'" :title="full ? '退出全屏' : '全屏'" @click="setFull(!full)">
+                <Icon :name="full ? 'shrink' : 'expand'" />
+              </button>
+            </template>
+          </PlanEditor>
+        </div>
+        <div v-if="empty && !(arranging && mode === '2d')" class="absolute inset-0 grid place-items-center p-4">
+          <div class="card max-w-sm p-5">
+            <h2 class="text-base font-semibold text-slate-900">先把家搭起来</h2>
+            <p class="hint mt-1">先加几个房间，再从家具目录里挑柜子、架子往里放。大小、层数和位置都能随时改。</p>
+            <div class="mt-4 flex flex-wrap gap-2">
+              <button type="button" class="btn btn-primary" @click="addRoom"><Icon name="plus" />加一个房间</button>
+              <button type="button" class="btn btn-secondary" @click="drawRoom"><Icon name="edit" />照户型画</button>
             </div>
           </div>
-          <div class="md:col-span-4">
-            <label class="label">所在父级</label>
-            <select v-model="form.parent_id" class="input">
-              <option :value="null">📁 根目录</option>
-              <option v-for="t in validParents" :key="t.id" :value="t.id">{{ t.full_path }}</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="grid grid-cols-2 md:grid-cols-7 gap-2 text-sm">
-          <div class="md:col-span-2"><label class="label">名称</label><input v-model="form.name" class="input" /></div>
-          <div><label class="label">宽 w</label><input v-model.number="form.w" type="number" step="0.05" min="0.05" class="input" /></div>
-          <div><label class="label">高 h</label><input v-model.number="form.h" type="number" step="0.05" min="0.05" class="input" /></div>
-          <div><label class="label">深 d</label><input v-model.number="form.d" type="number" step="0.05" min="0.05" class="input" /></div>
-          <div><label class="label">朝向°</label><input v-model.number="form.rot" type="number" step="5" class="input" /></div>
-          <div><label class="label">颜色</label><input v-model="form.color" type="color" class="input h-9 p-1" /></div>
-        </div>
-        <div class="mt-2">
-          <LevelSlotFields v-model="form.levelTrio"
-                           :selected-loc="selected"
-                           :parent-loc="parentLoc"
-                           :all-locations="locations"
-                           :live-width="form.w" />
-        </div>
-        <!-- Per-room "show item cubes" toggle. Only relevant for room nodes —
-             items in other location kinds always follow whatever the containing
-             room's setting is. Stored as a list of room IDs in localStorage. -->
-        <div v-if="selected.kind === 'room'" class="mt-3 p-2 bg-slate-50 rounded-md border border-slate-200">
-          <label class="flex items-center gap-2 text-sm cursor-pointer">
-            <input type="checkbox"
-                   :checked="shownItemRoomIds.includes(selected.id)"
-                   @change="toggleShownRoom(selected.id, $event.target.checked)" />
-            <span>在 3D 显示<b>本房间内物品</b>方块标记</span>
-          </label>
-          <div class="text-xs text-slate-500 mt-1">
-            默认关闭。开启后,房间内所有收纳容器(柜子/抽屉/箱子...)的物品会在容器的物理中心点显示一个粉色方块,
-            方便看哪些容器里有东西。被搜索高亮的物品始终可见,与本开关无关。
-          </div>
-        </div>
-        <div class="mt-3 flex gap-2 items-center">
-          <button class="btn btn-primary" @click="applyProps">保存</button>
-          <span class="text-xs text-slate-500 truncate">2D 拖空白平移,3D 拖物体三维移动,Delete 删除。</span>
         </div>
       </div>
-    </div>
 
-    <!-- Tree drawer (overlay; toggled by 🗂 button) -->
-    <div v-if="treeOpen" class="fixed inset-0 z-30 flex">
-      <div class="absolute inset-0 bg-black/30" @click="treeOpen = false"></div>
-      <aside class="relative ml-auto w-80 max-w-[90vw] h-full bg-white shadow-2xl flex flex-col">
-        <div class="px-4 py-3 border-b flex items-center justify-between">
-          <div class="font-semibold">🗂 结构树</div>
-          <button class="btn btn-secondary text-xs" @click="treeOpen = false">✕ 关闭</button>
-        </div>
-        <div class="flex-1 overflow-auto p-2 text-sm">
-          <div v-if="!locationTree.length" class="text-slate-400 p-2 text-center">先添加房间</div>
-          <ul>
-            <LocationTreeNode v-for="n in locationTree" :key="n.id"
-                              :node="n" :selected-id="selectedId"
-                              :counts="itemCountByLoc" :depth="0"
-                              @select="selectFromTree" />
-          </ul>
-        </div>
+      <aside v-show="open" ref="side" :class="['card side', adding && 'picking', away && 'away']">
+        <FurniturePicker v-if="adding" v-model:room="room" class="min-h-0 flex-1" :rooms="rooms" :host="byId.get(hostId) || null" :strip="docked" :busy="placing"
+                         @add="add" @carry="carry" @add-room="addRoom" @close="adding = false" />
+
+        <template v-else-if="item">
+          <header class="head">
+            <div class="min-w-0 flex-1">
+              <h2 class="title">{{ item.name }}</h2>
+              <p class="hint">{{ item.quantity ? `${item.quantity} 件` : '已用完' }} · {{ item.location_path || '未指定位置' }}</p>
+            </div>
+            <button type="button" class="btn btn-ghost btn-icon" aria-label="回到位置列表" @click="back"><Icon name="close" /></button>
+          </header>
+          <div class="space-y-3 p-4">
+            <ItemQuickActions :item-id="item.id" :locations="locations" />
+            <p v-if="item.note" class="hint">{{ item.note }}</p>
+            <div class="flex flex-wrap gap-x-4 gap-y-2 text-sm">
+              <button v-if="item.location_id" type="button" class="link" @click="show('location', item.location_id)">看看旁边还有什么</button>
+              <button type="button" class="link" @click="go('items', { itemId: item.id })">改名字、分类和备注</button>
+            </div>
+          </div>
+        </template>
+
+        <template v-else-if="loc">
+          <header class="head">
+            <Icon :name="iconOf(loc.id)" class="mt-[9px] shrink-0 text-slate-500" />
+            <div class="min-w-0 flex-1">
+              <h2 class="title">{{ loc.name }}</h2>
+              <p v-if="loc.full_path !== loc.name" class="hint">{{ loc.full_path }}</p>
+            </div>
+            <button type="button" class="btn btn-ghost btn-icon" aria-label="回到位置列表" @click="back"><Icon name="close" /></button>
+          </header>
+          <div v-if="arranging" class="p-4">
+            <LocationForm :key="loc.id" :loc="loc" :locations="locations" :save="edits.change" live @duplicate="duplicate" @remove="removePicked" />
+          </div>
+          <template v-else>
+            <div class="flex flex-wrap gap-2 px-4 pt-4">
+              <button type="button" class="btn btn-secondary" @click="arranging = true"><Icon name="edit" />编辑</button>
+              <button v-if="loc.kind === 'room'" type="button" class="btn btn-ghost" @click="openCatalog"><Icon name="plus" />添加家具</button>
+              <button v-else type="button" class="btn btn-ghost" @click="addInside"><Icon name="plus" />{{ loc.kind === 'home' ? '加一个房间' : '里面加个位置' }}</button>
+            </div>
+            <p v-if="!inside.length" class="hint px-4 py-5">这里还没有东西。<button type="button" class="link" @click="go('items', { locationId: loc.id })">去物品页添加</button></p>
+            <div v-for="g in inside" :key="g.id" class="px-2 pt-3 last:pb-3">
+              <button v-if="g.path" type="button" class="group-head" @click="show('location', g.id)">{{ g.path }}</button>
+              <button v-for="i in g.items" :key="i.id" type="button" class="row" @click="show('item', i.id)">
+                <span class="min-w-0 flex-1 break-words">{{ i.name }}</span>
+                <span class="shrink-0 tabular-nums text-slate-500">{{ i.quantity || '已用完' }}</span>
+              </button>
+            </div>
+          </template>
+        </template>
+
+        <template v-else>
+          <header class="head !items-center">
+            <h2 class="title flex-1">位置</h2>
+            <button type="button" class="btn btn-ghost" @click="addRoom"><Icon name="plus" />加房间</button>
+          </header>
+          <p v-if="arranging && !empty" class="hint px-4 pt-3">在画面里点一件家具就能拖着走，这里会换成它的尺寸和分层。要添新的，点上面的“添加家具”。</p>
+          <div v-if="!ready" class="space-y-2 p-4"><div v-for="n in 6" :key="n" class="skeleton h-9"></div></div>
+          <LocationTree v-else class="p-2" :locations="laidOut" :selected-id="null" :item-counts="counts" :extras="false" @select="show('location', $event)" />
+        </template>
       </aside>
     </div>
+
+    <Teleport to="body">
+      <img v-if="ghost" v-show="!ghost.seen" class="ghost" :src="`${FOLDER}${ghost.entry.key}.webp`" alt="" :style="{ transform: `translate(${ghost.x}px, ${ghost.y}px) translate(-50%, -60%)` }" />
+    </Teleport>
   </div>
 </template>
+
+<style scoped>
+.space { @apply flex flex-col gap-3; }
+.bar { @apply relative z-[2] flex flex-wrap items-center gap-2; }
+.split { @apply grid gap-3; }
+.views { @apply relative; height: clamp(320px, 56vh, 640px); }
+.view { @apply h-full min-h-0 min-w-0 overflow-hidden rounded-xl; }
+.pair { @apply grid gap-3; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.side { @apply min-w-0; }
+.picking { @apply flex flex-col overflow-hidden; }
+@media (min-width: 1024px) {
+  .space { height: var(--page); min-height: 520px; }
+  .split { @apply min-h-0 flex-1; grid-template-columns: minmax(0, 1fr) 336px; }
+  .views { height: auto; }
+  .side { @apply overflow-y-auto overscroll-contain; }
+  .side.picking { @apply overflow-hidden; }
+}
+
+/* 全屏: 夹在顶栏 (10) 和菜单 (30) 中间 */
+.full {
+  @apply fixed bottom-0 left-0 right-0 top-0 z-20 gap-0 bg-slate-100;
+  height: auto; min-height: 0;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+}
+.full .bar { @apply border-b border-slate-200 bg-white px-3 py-2; }
+.full .split { @apply relative block min-h-0 flex-1; }
+.full .views { @apply h-full; }
+.full .view { @apply rounded-none; }
+.full .pair { @apply gap-0; }
+.full .pair > .view + .view { @apply border-l border-slate-200; }
+.full .side {
+  @apply absolute z-[1] overflow-y-auto overscroll-contain;
+  box-shadow: 0 4px 16px -4px rgb(27 26 25 / .24);
+  transition: opacity .15s;
+  left: .5rem; right: .5rem; bottom: calc(.5rem + env(safe-area-inset-bottom)); max-height: min(44vh, 420px);
+}
+.full .side.picking { @apply overflow-hidden; }
+.full .away { opacity: 0; pointer-events: none; }
+@media (min-width: 1024px) {
+  .full .side { left: auto; right: .75rem; top: 68px; bottom: auto; width: 336px; max-height: calc(100% - 68px - .75rem); }
+  .full .side.picking { bottom: .75rem; }
+}
+
+.head { @apply sticky top-0 z-[1] flex items-start gap-2 border-b border-slate-200 bg-white py-2 pl-4 pr-2; }
+.title { @apply break-words pt-1.5 text-base font-semibold leading-6 text-slate-900; }
+.row { @apply flex w-full items-center gap-3 rounded-lg px-2 py-1.5 text-left text-sm text-slate-900 transition-colors duration-150 hover:bg-slate-100 active:bg-slate-200; min-height: var(--tap); }
+.group-head { @apply w-full rounded-md px-2 py-1 text-left text-xs font-medium text-slate-500 hover:text-slate-900; }
+.ghost { @apply pointer-events-none fixed left-0 top-0 z-50 w-32 rounded-lg; box-shadow: 0 8px 24px -6px rgb(27 26 25 / .35); }
+</style>

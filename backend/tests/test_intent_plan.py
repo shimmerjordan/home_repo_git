@@ -15,7 +15,8 @@ from _fixtures import item_by, make_session, seed
 from app import models
 from app.config import AppConfig
 from app.llm import intent as I
-from app.services.inventory import annotate_undoable, serialize_transaction
+from app.schemas import IntentOperationResult, IntentOption
+from app.services.inventory import annotate_undoable, record_stock_change, serialize_transaction
 from app.services.summary import split_segments
 
 
@@ -120,6 +121,7 @@ class PlanTest(unittest.TestCase):
     def test_item_id_without_name_falls_back_to_that_item(self):
         """模型只给 item_id 不给 item_name —— 不能预选一个空名字的"新建"。"""
         pb = item_by(self.items, "充电宝")
+        record_stock_change(self.db, pb, "take_out", 1)
         r = plan(self.db, "把它放回书桌1", [{
             "intent": "put_in", "item_id": pb.id, "item_name": None,
             "location_id": self.locs["我家/书房/书桌1"].id,
@@ -137,7 +139,7 @@ class PlanTest(unittest.TestCase):
         }])
         op = r["operations"][0]
         self.assertEqual(op["selected"], "skip")
-        self.assertIn("没识别出物品名", op["reason"])
+        self.assertIn("没听出是哪件东西", op["reason"])
 
     def test_take_out_with_only_guessed_id_is_flagged_fuzzy(self):
         """取出/用完不能新建, 只有 id 时用它但标成"猜的"。"""
@@ -225,6 +227,7 @@ class PlanTest(unittest.TestCase):
     # ---- 多物品一条不丢 ----
 
     def test_multi_op_plan_keeps_every_item(self):
+        record_stock_change(self.db, item_by(self.items, "充电器"), "take_out", 2)
         r = plan(self.db, "我用完了洗手液, 拿了螺丝刀和卷尺, 把两个充电器放回书桌1", [
             {"intent": "consume", "item_name": "洗手液", "quantity": 1},
             {"intent": "take_out", "item_name": "螺丝刀", "quantity": 1},
@@ -256,6 +259,7 @@ class PlanTest(unittest.TestCase):
 
     def test_find_is_answered_inline_not_planned(self):
         """查询是只读的, 不该逼用户点确认。"""
+        record_stock_change(self.db, item_by(self.items, "卷尺"), "take_out", 1)
         r = plan(self.db, "螺丝刀在哪, 顺便把卷尺放回书房", [
             {"intent": "find", "item_name": "螺丝刀", "quantity": 1},
             {"intent": "put_in", "item_name": "卷尺", "quantity": 1,
@@ -379,7 +383,7 @@ class UndoableTest(unittest.TestCase):
         tx = self._tx(driver, "adjust")
         rows = annotate_undoable(self.db, [serialize_transaction(tx)])
         self.assertFalse(rows[0]["undoable"])
-        self.assertIn("操作前的数量", rows[0]["undo_note"])
+        self.assertIn("盘点", rows[0]["undo_note"])
 
     def test_annotate_is_constant_queries_not_n_plus_1(self):
         """标注本身对 N 条流水只发常数条 SQL —— 近期记录每 30s 轮询一次, 不能退化成 N+1。
@@ -482,9 +486,9 @@ class UnifiedPathTest(unittest.TestCase):
         self.assertEqual(
             db.query(models.Item).filter(models.Item.name == "跑步机").count(), 1)
 
-    def test_execute_batch_putin_unknown_item_does_not_autocreate(self):
-        """上面两条测的是单条操作折回顶层字段那条路; 这条专测 _execute_batch
-        本身 (>=2 条操作才会走到) —— 两条子路径都得收紧, 不能只堵一个口子。"""
+    def test_unknown_item_among_several_holds_everything(self):
+        """一句两件, 有一件库里没有: 整句先问, 认得出的那件也不先做。
+        以前是先做一半, 群里再回"确认"就把做过的那半又做一遍。"""
         db = make_session()
         seed(db)
         before = db.query(models.Item).count()
@@ -504,11 +508,11 @@ class UnifiedPathTest(unittest.TestCase):
         new_op = next(o for o in r["operations"] if o["item_name"] == "跑步机")
         self.assertTrue(new_op["pending"])
         self.assertFalse(new_op["executed"])
-        # 同批里认得出的那条不能被连累。
         known_op = next(o for o in r["operations"] if o["item_name"] == "螺丝")
-        self.assertTrue(known_op["executed"])
+        self.assertFalse(known_op["executed"])
+        self.assertEqual(known_op["selected"], f"i:{known_op['item_id']}", "认得出的已经选好了")
 
-    def test_execute_batch_putin_with_force_new_still_creates(self):
+    def test_several_putins_with_force_new_still_create(self):
         db = make_session()
         seed(db)
         parsed = {"intent": "put_in", "confidence": 1.0, "speech": "",
@@ -590,6 +594,334 @@ class UnifiedPathTest(unittest.TestCase):
                          "不能复用模型那句'已存入' —— 什么都没写库")
         self.assertEqual(
             db.query(I.models.Item).filter(I.models.Item.name == "跑步机").count(), 0)
+
+
+class PutDownTest(unittest.TestCase):
+    """"把 X 放到 Y": 是家里那件换个地方, 还是又多了几件。
+
+    曾经没说几件也一律加一件: 家里就一个充电宝, 挪了次地方变成两个。
+    """
+
+    def setUp(self):
+        self.db = make_session()
+        self.locs, self.items = seed(self.db)
+        self.box = self.locs["我家/书房/工具箱"]
+        self.bath = self.locs["我家/卫生间/洗漱柜"]
+
+    def tearDown(self):
+        self.db.close()
+
+    def _say(self, text, *ops, plan_only=False):
+        """ops: (名字, 位置[, 模型给的数量]) 或写全的 dict。"""
+        rows = [o if isinstance(o, dict) else {
+            "intent": "put_in", "item_name": o[0], "location_name": o[1], "quantity": (o[2:] or (1,))[0]} for o in ops]
+        return I.execute_intent(self.db, text, parsed_with(rows, confidence=0.95), AppConfig(), plan_only=plan_only)
+
+    def _now(self, name):
+        it = item_by(self.items, name)
+        return it.quantity, it.location.name
+
+    def test_it_moves_and_the_count_stays(self):
+        r = self._say("把充电宝放到洗漱柜", ("充电宝", "洗漱柜"))
+        self.assertEqual(self._now("充电宝"), (1, "洗漱柜"))
+        self.assertEqual(r["speech"], "已把充电宝挪到我家 / 卫生间 / 洗漱柜(共1)")
+        op = r["operations"][0]
+        self.assertEqual((op["intent"], op["keep_quantity"], op["quantity"], op["remaining"]), ("put_in", True, 1, 1))
+        tx = self.db.get(models.Transaction, op["transaction_id"])
+        self.assertEqual((tx.action, tx.location_id), ("move", self.bath.id))
+
+    def test_all_of_them_move_together(self):
+        r = self._say("把螺丝放到洗漱柜", ("螺丝", "洗漱柜"))
+        self.assertEqual(self._now("螺丝"), (30, "洗漱柜"))
+        self.assertEqual(r["operations"][0]["quantity"], 30)
+
+    def test_the_plan_says_it_is_a_move(self):
+        r = self._say("把充电宝放到洗漱柜", ("充电宝", "洗漱柜"), plan_only=True)
+        op = r["operations"][0]
+        self.assertEqual((r["stage"], op["pending"], op["keep_quantity"]), ("plan", True, True))
+        self.assertEqual({o["key"]: o["quantity"] for o in op["options"] if o["kind"] != "fuzzy"},
+                         {op["selected"]: 0, "new": 1})
+        self.assertEqual(r["speech"], "要把充电宝挪到我家 / 卫生间 / 洗漱柜 吗? 请确认")
+        self.assertTrue(I.decisions_from_plan(r)[0]["keep_quantity"])
+
+    def test_taken_things_come_back(self):
+        """拿走过两节没还, "放回去"就是那两节。"""
+        batteries = item_by(self.items, "电池", "书桌1")
+        self._say("从书桌1拿了两节电池", {"intent": "take_out", "item_id": batteries.id, "item_name": "电池", "quantity": 2})
+        self.assertEqual(batteries.quantity, 6)
+        r = self._say("把电池放回书桌1", {"intent": "put_in", "item_id": batteries.id, "item_name": "电池",
+                                     "location_name": "书桌1", "quantity": 1})
+        self.assertEqual((batteries.quantity, r["operations"][0]["quantity"]), (8, 2))
+
+    def test_the_plan_says_it_counts_as_returned(self):
+        """盒里还有, 又记着拿走没还: 件数会加上。不说清为什么, 就像凭空多了几件。"""
+        self._say("拿了两个螺丝", {"intent": "take_out", "item_name": "螺丝", "quantity": 2})
+        r = self._say("把螺丝放到洗漱柜", ("螺丝", "洗漱柜"), plan_only=True)
+        op = r["operations"][0]
+        chosen = next(o for o in op["options"] if o["key"] == op["selected"])
+        self.assertEqual((chosen["quantity"], chosen["still_out"], chosen["stock"]), (2, 2, 28))
+        self.assertEqual(r["speech"], "要放回螺丝×2到我家 / 卫生间 / 洗漱柜 吗? 请确认")
+        bought = self._say("又买了三个螺丝放到洗漱柜", ("螺丝", "洗漱柜", 3), plan_only=True)
+        self.assertEqual({o["still_out"] for o in bought["operations"][0]["options"] if o["item_id"]}, {0})
+        # 响应模型会悄悄丢掉没声明的字段
+        self.assertEqual((set(op) - set(IntentOperationResult.model_fields), set(chosen) - set(IntentOption.model_fields)),
+                         (set(), set()))
+        self.assertEqual(bought["speech"], "要存入螺丝×3到我家 / 卫生间 / 洗漱柜 吗? 请确认")
+
+    def test_the_only_one_taken_and_put_elsewhere(self):
+        self._say("拿了充电宝", {"intent": "take_out", "item_name": "充电宝", "quantity": 1})
+        self._say("充电宝放洗漱柜了", ("充电宝", "洗漱柜"))
+        self.assertEqual(self._now("充电宝"), (1, "洗漱柜"))
+
+    def test_taken_and_put_down_in_one_breath(self):
+        self._say("把充电宝拿出来放到洗漱柜",
+                  {"intent": "take_out", "item_name": "充电宝", "quantity": 1}, ("充电宝", "洗漱柜"))
+        self.assertEqual(self._now("充电宝"), (1, "洗漱柜"))
+
+    def test_already_there_needs_no_confirmation(self):
+        for text, place in (("把充电宝放回书桌1", "书桌1"), ("充电宝放回去了", None), ("把充电宝放到书房", "书房")):
+            r = self._say(text, ("充电宝", place), plan_only=True)
+            self.assertEqual((r["stage"], r["needs_confirmation"], r["executed"]), ("direct", False, False), text)
+            self.assertEqual(r["speech"], "充电宝本来就在我家 / 书房 / 书桌1, 还是 1 件", text)
+            self.assertEqual([c["item_name"] for c in r["candidates"]], ["充电宝"], text)
+        self.assertEqual(self._now("充电宝"), (1, "书桌1"))
+        self.assertEqual(self.db.query(models.Transaction).count(), 0)
+
+    def test_a_room_is_not_more_exact_than_the_desk_in_it(self):
+        """记在书桌1 的东西, 说放在书房: 还是书桌1, 别把位置改粗了。加件数、拿走再放回来也一样。"""
+        self._say("又买了一个充电宝放书房", ("充电宝", "书房"))
+        self.assertEqual(self._now("充电宝"), (2, "书桌1"))
+        self._say("拿了充电宝", {"intent": "take_out", "item_name": "充电宝", "quantity": 1})
+        self._say("充电宝放书房了", ("充电宝", "书房"))
+        self.assertEqual(self._now("充电宝"), (2, "书桌1"))
+
+    def test_out_of_the_box_into_the_cabinet(self):
+        """它在柜子里的盒子里。"放到柜子"是拿出来放, "放回柜子"说的就是盒子那儿。"""
+        case = models.Location(name="盒子", kind="box", parent_id=self.bath.id)
+        self.db.add(case)
+        self.db.flush()
+        bank = item_by(self.items, "充电宝")
+        for text, place in (("把充电宝放回洗漱柜", "盒子"), ("把充电宝放到洗漱柜", "洗漱柜"), ("把充电宝挪到洗漱柜", "洗漱柜")):
+            bank.location_id = case.id
+            self.db.commit()
+            self._say(text, ("充电宝", "洗漱柜"))
+            self.assertEqual(self._now("充电宝"), (1, place), text)
+        bank.location_id = case.id
+        self.db.commit()
+        self._say("把充电宝从盒子里拿出来放到洗漱柜",
+                  {"intent": "take_out", "item_name": "充电宝", "quantity": 1}, ("充电宝", "洗漱柜"))
+        self.assertEqual(self._now("充电宝"), (1, "洗漱柜"))
+
+    def test_already_there_does_not_hold_up_the_rest(self):
+        r = self._say("充电宝放回书桌1, 卷尺放工具箱", ("充电宝", "书桌1"), ("卷尺", "工具箱"), plan_only=True)
+        self.assertEqual([o["pending"] for o in r["operations"]], [False, True])
+        done = I.apply_operations(self.db, "", I.decisions_from_plan(r), {})
+        self.assertEqual([o["item_name"] for o in done["operations"]], ["卷尺"])
+        self.assertEqual((self._now("充电宝"), self._now("卷尺")), ((1, "书桌1"), (1, "工具箱")))
+
+    def test_new_ones_are_counted(self):
+        for text, name, n in (("又买了一瓶洗手液放洗漱柜", "洗手液", 1), ("买的洗手液放洗漱柜了", "洗手液", 1),
+                              ("超市买的, 洗手液放洗漱柜", "洗手液", 1), ("老王送的充电宝放书桌1", "充电宝", 1),
+                              ("往书桌1放了个充电宝", "充电宝", 1), ("往书桌1放了五个充电器", "充电器", 5)):
+            before, place = self._now(name)
+            self._say(text, (name, place, n))
+            self.assertEqual(self._now(name), (before + n, place), text)
+
+    def test_things_that_run_out_are_restocked_where_they_live(self):
+        """"把洗手液放进洗漱柜", 那儿本来就有一瓶: 多半是新买的。放回去的不是。"""
+        self._say("把洗手液放进洗漱柜", ("洗手液", "洗漱柜"))
+        self.assertEqual(self._now("洗手液"), (2, "洗漱柜"))
+        self._say("把洗手液放回洗漱柜", ("洗手液", "洗漱柜"))
+        self.assertEqual(self._now("洗手液"), (2, "洗漱柜"))
+
+    def test_used_up_ones_are_back_in_stock(self):
+        self._say("把抽纸放进洗漱柜", ("抽纸", "洗漱柜"))
+        self.assertEqual(self._now("抽纸"), (1, "洗漱柜"))
+
+    def test_saying_how_many_there_are_is_not_adding(self):
+        """家里就两个充电器, "把两个充电器放到工具箱"说的是它们。说三个, 就是另外三个。"""
+        self._say("把两个充电器放到工具箱", ("充电器", "工具箱", 2))
+        self.assertEqual(self._now("充电器"), (2, "工具箱"))
+        self._say("把三个充电器放到工具箱", ("充电器", "工具箱", 3))
+        self.assertEqual(self._now("充电器"), (5, "工具箱"))
+
+    def test_said_to_move_never_adds(self):
+        self._say("把螺丝挪到洗漱柜", ("螺丝", "洗漱柜"))
+        self._say("把十个螺丝搬到工具箱", ("螺丝", "工具箱", 10))
+        self.assertEqual(self._now("螺丝"), (30, "工具箱"))
+
+    def test_words_inside_names_mean_nothing(self):
+        """"移动电源"不是挪地方, "补胎包"不是补货, "3个抽屉柜"不是三件。"""
+        for name in ("补胎包", "移动硬盘"):
+            self.db.add(models.Item(name=name, category="工具", quantity=1, location_id=self.box.id))
+        self.db.add(models.Location(name="3个抽屉柜", kind="cabinet", parent_id=self.locs["我家/书房"].id))
+        self.db.commit()
+        for name in ("补胎包", "移动硬盘"):
+            self.assertEqual(I._told_about(f"把{name}放到3个抽屉柜", name, [name, "3个抽屉柜"]), {"counted": False, "how": ""})
+            self._say(f"把{name}放到3个抽屉柜", (name, "3个抽屉柜"))
+            it = self.db.query(models.Item).filter_by(name=name).one()
+            self.assertEqual((it.quantity, it.location.name), (1, "3个抽屉柜"))
+        self.assertEqual(I._told_about("把两个移动电源放到工具箱", "移动电源", ["移动电源", "工具箱"]),
+                         {"counted": True, "how": ""})
+
+    def test_each_clause_speaks_for_itself(self):
+        text = "买了牛奶放冰箱, 再把剪刀放到书桌1"
+        names = ["牛奶", "冰箱", "剪刀", "书桌1"]
+        self.assertEqual(I._told_about(text, "牛奶", names)["how"], "new")
+        self.assertEqual(I._told_about(text, "剪刀", names)["how"], "")
+
+    def test_same_name_elsewhere_is_the_one_to_move(self):
+        """书桌1 和洗漱柜都有剪刀。"把剪刀放到书桌1", 多半是洗漱柜那把要过来 —— 但得问。"""
+        for place in (self.locs["我家/书房/书桌1"], self.bath):
+            self.db.add(models.Item(name="剪刀", category="工具", quantity=1, location_id=place.id))
+        self.db.commit()
+        r = self._say("把剪刀放到书桌1", ("剪刀", "书桌1"))
+        op = r["operations"][0]
+        self.assertEqual((r["stage"], op["matched_by"], op["keep_quantity"]), ("plan", "ambiguous", True))
+        self.assertEqual(self.db.get(models.Item, op["item_id"]).location_id, self.bath.id)
+
+    def test_picking_a_used_up_one_in_the_plan_makes_it_one(self):
+        """方案里改记到另一件上, 那件已经用完了: 放下一件, 就是有了一件。"""
+        paper = item_by(self.items, "抽纸")
+        r = I.apply_operations(self.db, "", [{"intent": "put_in", "option_key": f"i:{paper.id}", "keep_quantity": True,
+                                              "location_id": self.box.id}], {})
+        self.assertEqual(self._now("抽纸"), (1, "工具箱"))
+        self.assertIn("已存入抽纸×1", r["speech"])
+
+    def test_no_place_picked_changes_nothing(self):
+        bank = item_by(self.items, "充电宝")
+        for loc_id in (None, bank.location_id):
+            r = I.apply_operations(self.db, "", [{"intent": "put_in", "option_key": f"i:{bank.id}",
+                                                  "keep_quantity": True, "location_id": loc_id}], {})
+            self.assertFalse(r["executed"])
+            self.assertEqual(r["speech"], "充电宝本来就在我家 / 书房 / 书桌1, 没有要改的")
+        self.assertEqual(self.db.query(models.Transaction).count(), 0)
+
+    def test_older_clients_still_add(self):
+        """不认识 keep_quantity 的调用方照旧: 说几件加几件。"""
+        bank = item_by(self.items, "充电宝")
+        I.apply_operations(self.db, "", [{"intent": "put_in", "option_key": f"i:{bank.id}", "quantity": 2,
+                                          "location_id": self.bath.id}], {})
+        self.assertEqual(self._now("充电宝"), (3, "洗漱柜"))
+
+
+class DirectPathTest(unittest.TestCase):
+    """关了逐条确认 / 在群里说: 走的是同一份方案, 说得清楚的直接做。"""
+
+    def setUp(self):
+        self.db = make_session()
+        self.locs, self.items = seed(self.db)
+
+    def tearDown(self):
+        self.db.close()
+
+    def _say(self, text, *ops, confidence=0.95):
+        ops = [{"item_id": None, "location_id": None, "location_name": None,
+                "quantity": 1, "force_new": False, **o} for o in ops]
+        return I.execute_intent(self.db, text, parsed_with(ops, confidence=confidence), AppConfig())
+
+    def test_a_similar_name_is_never_used_instead(self):
+        """"把7号电池放进洗漱柜", 库里只有五号电池 —— 曾经直接给五号电池加一件, 还把它搬了家。"""
+        r = self._say("把7号电池放进洗漱柜", {"intent": "put_in", "item_name": "7号电池", "location_name": "洗漱柜"})
+        self.assertFalse(r["executed"])
+        self.assertEqual((r["stage"], r["operations"][0]["selected"]), ("plan", "new"))
+        self.assertEqual([it.quantity for it in self.items if it.name == "电池"], [8, 4])
+
+    def test_the_place_in_the_sentence_picks_the_right_one(self):
+        """"电池"有两处, 但说了是洗漱柜那份。"""
+        r = self._say("把洗漱柜里的电池拿走两个", {"intent": "take_out", "item_name": "电池", "quantity": 2})
+        self.assertTrue(r["executed"])
+        self.assertEqual(item_by(self.items, "电池", "洗漱柜").quantity, 2)
+        self.assertEqual(item_by(self.items, "电池", "书桌1").quantity, 8)
+
+    def test_same_name_in_two_places_asks_which(self):
+        r = self._say("拿两个电池", {"intent": "take_out", "item_name": "电池", "quantity": 2})
+        self.assertEqual((r["stage"], r["executed"]), ("plan", False))
+        self.assertEqual(r["operations"][0]["matched_by"], "ambiguous")
+
+    def test_only_the_place_with_stock_counts(self):
+        item_by(self.items, "电池", "书桌1").quantity = 0
+        self.db.commit()
+        r = self._say("拿两个电池", {"intent": "take_out", "item_name": "电池", "quantity": 2})
+        self.assertTrue(r["executed"])
+        self.assertEqual(item_by(self.items, "电池", "洗漱柜").quantity, 2)
+
+    def test_unregistered_place_is_said_out_loud(self):
+        """说了放哪但没登记过那个位置: 不能悄悄丢掉。"""
+        op = {"intent": "put_in", "item_name": "卷尺", "location_name": "阳台"}
+        r = self._say("把卷尺放到阳台", op)
+        self.assertFalse(r["executed"])
+        self.assertIn("没有登记过「阳台」", r["operations"][0]["reason"])
+        self.assertIn("没有登记过「阳台」, 卷尺放哪", r["speech"])
+        done = I.apply_operations(self.db, "把卷尺放到阳台", I.decisions_from_plan(r), {})
+        self.assertFalse(done["executed"])
+        self.assertIn("没有登记过「阳台」, 卷尺的位置没改", done["speech"])
+        self.assertEqual(item_by(self.items, "卷尺").quantity, 1)
+
+    def test_unregistered_place_still_counts_new_ones(self):
+        op = {"intent": "put_in", "item_name": "卷尺", "location_name": "阳台", "quantity": 2}
+        r = self._say("买了两把卷尺放到阳台", op)
+        done = I.apply_operations(self.db, "买了两把卷尺放到阳台", I.decisions_from_plan(r), {})
+        self.assertTrue(done["executed"])
+        self.assertIn("没有登记过「阳台」, 位置没改", done["speech"])
+        self.assertEqual(item_by(self.items, "卷尺").quantity, 3)
+
+    def test_missing_item_does_not_block_the_rest(self):
+        """要拿的两件里有一件库里没有, 没什么可问的: 另一件照拿, 没有的说一声。"""
+        r = self._say("拿卷尺和跑步机", {"intent": "take_out", "item_name": "卷尺"},
+                      {"intent": "take_out", "item_name": "跑步机"})
+        self.assertTrue(r["executed"])
+        self.assertEqual(item_by(self.items, "卷尺").quantity, 0)
+        self.assertIn("库里没有「跑步机」", r["speech"])
+
+    def test_not_sure_asks_first_and_names_the_real_item(self):
+        r = self._say("拿五号电池", {"intent": "take_out", "item_name": "移动电源"}, confidence=0.2)
+        self.assertEqual((r["stage"], r["executed"], r["needs_confirmation"]), ("direct", False, True))
+        self.assertIn("取出充电宝×1", r["speech"])
+        again = I.execute_intent(self.db, "拿五号电池",
+                                 {**r["pending_action"], "confidence": 1.0, "speech": ""}, AppConfig())
+        self.assertTrue(again["executed"])
+        self.assertEqual(item_by(self.items, "充电宝").quantity, 0)
+
+    def test_not_sure_and_unclear_place_shows_the_plan(self):
+        self.db.add(models.Location(name="书桌10", kind="box", parent_id=self.locs["我家/书房"].id))
+        self.db.commit()
+        r = self._say("把卷尺放书桌", {"intent": "put_in", "item_name": "卷尺", "location_name": "书桌"}, confidence=0.2)
+        self.assertEqual(r["stage"], "plan")
+        self.assertEqual(len(r["operations"][0]["location_options"]), 2)
+
+    def test_two_places_with_the_same_name_are_both_offered(self):
+        for room in ("我家/书房", "我家/卫生间"):
+            self.db.add(models.Location(name="柜子", kind="box", parent_id=self.locs[room].id))
+        self.db.commit()
+        r = self._say("把卷尺放柜子里", {"intent": "put_in", "item_name": "卷尺", "location_name": "柜子"})
+        self.assertFalse(r["executed"])
+        self.assertEqual(sorted(o["path"] for o in r["operations"][0]["location_options"]),
+                         ["我家 / 书房 / 柜子", "我家 / 卫生间 / 柜子"])
+
+    def test_spaces_in_names_do_not_matter(self):
+        self.locs["我家/书房/工具箱"].name = "工具箱 2"
+        self.db.commit()
+        r = self._say("把卷尺放进工具箱2", {"intent": "put_in", "item_name": "卷 尺", "location_name": "工具箱2"})
+        self.assertTrue(r["executed"])
+        self.assertEqual(item_by(self.items, "卷尺").location_id, self.locs["我家/书房/工具箱"].id)
+
+    def test_change_made_while_the_model_was_thinking_is_kept(self):
+        """等模型回话的几秒里, 别处又存了 10 颗螺丝 —— 这里再拿 1 颗, 是 39 不是 29。"""
+        from sqlalchemy import text as sql
+        screws = item_by(self.items, "螺丝")
+        self.assertEqual(screws.quantity, 30)
+        self.db.execute(sql("UPDATE items SET quantity = 40 WHERE id = :i"), {"i": screws.id})
+        self._say("拿一颗螺丝", {"intent": "take_out", "item_name": "螺丝"})
+        self.assertEqual(screws.quantity, 39)
+
+    def test_several_questions_at_once(self):
+        r = self._say("充电宝和电池在哪", {"intent": "find", "item_name": "充电宝"},
+                      {"intent": "find", "item_name": "电池"})
+        self.assertEqual((r["intent"], r["stage"], r["needs_confirmation"]), ("find", "direct", False))
+        self.assertIn("充电宝在我家 / 书房 / 书桌1", r["speech"])
+        self.assertIn("电池在 2 个地方都有", r["speech"])
+        self.assertEqual(len(r["candidates"]), 3)
 
 
 class QuantityDeltaTest(unittest.TestCase):
