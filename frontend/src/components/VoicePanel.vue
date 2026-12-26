@@ -2,6 +2,7 @@
 // 语音页: 左边说话、看结果, 右边在家里把东西指出来。一次对话怎么一步步走在 useVoiceSession 里。
 import { computed, defineAsyncComponent, h, nextTick, ref, watch } from 'vue'
 import { shortPath } from '../composables/places'
+import { isLowEndDevice } from '../composables/sceneLayout'
 import { useInventoryStore } from '../composables/useInventoryStore'
 import { useNav } from '../composables/useNav'
 import { useScenePrefs } from '../composables/useScenePrefs'
@@ -146,6 +147,16 @@ const scene = ref(null)
 const stage = ref(null)
 const lit = ref([])
 const { lowQuality, openRoomIds, activeHomeId, reveal } = useScenePrefs(locations)
+// 旧设备(如 iPad 2019)上 three.js 那一坨又大又慢, 打开语音页先不加载 3D,
+// 等用户真要看位置时再挂上。会话内记住, 刷新后仍旧按需。
+const sceneOn = ref(!isLowEndDevice())
+let sceneQueued = null
+watch(scene, (s) => { if (s && sceneQueued) { const work = sceneQueued; sceneQueued = null; work(s) } })
+function withScene(work) {                 // 要动 3D 的入口都走这里: 没挂载就先挂载, 挂好再补做
+  if (scene.value) { work(scene.value); return }
+  sceneOn.value = true
+  sceneQueued = work
+}
 
 function targets(r) {
   if (r.recommendations?.length) return r.recommendations.map((x) => x.item_id)
@@ -185,13 +196,13 @@ async function corrected(itemId) {      // 改到另一件上了, 3D 里也改�
 async function look(work) {            // 窄屏上 3D 可能在屏幕外面
   await nextTick()
   stage.value?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
-  if (scene.value) work(scene.value)
+  withScene(work)
 }
 function openItem(row) {
   openRow.value = openRow.value === row.key ? '' : row.key
   if (!openRow.value) return
   reveal([byId.value.get(row.id)?.location_id])
-  nextTick(() => scene.value?.focusItems([row.id]))
+  nextTick(() => withScene((s) => s.focusItems([row.id])))
 }
 function lookAt(spotId) {
   if (!spotId) return
@@ -340,8 +351,15 @@ function lookAt(spotId) {
 
     <section v-if="!ready || locations.length" ref="stage" class="stage card overflow-hidden" aria-label="东西在家里的位置">
       <div v-if="!ready" class="skeleton h-full" />
-      <Scene3D v-else ref="scene" height="100%" :locations="locations" :items="items" :active-home-id="activeHomeId" :low-quality="lowQuality"
+      <Scene3D v-else-if="sceneOn" ref="scene" height="100%" :locations="locations" :items="items" :active-home-id="activeHomeId" :low-quality="lowQuality"
         :show-items-in-room-ids="openRoomIds" :highlight-item-ids="lit" />
+      <!-- 旧设备上先不加载 3D (包大、初始化慢), 点一下或点结果里的“看在哪”再挂上 -->
+      <div v-else class="grid h-full place-items-center p-4 text-center">
+        <div>
+          <button type="button" class="btn btn-secondary" @click="sceneOn = true">显示 3D 画面</button>
+          <p class="hint mt-2">这台设备较旧，3D 画面改为按需加载，打开更快</p>
+        </div>
+      </div>
     </section>
 
     <TodoList :locations="locations" :refresh-key="refreshKey" @locate="(r) => lookAt(r.placeId)" />

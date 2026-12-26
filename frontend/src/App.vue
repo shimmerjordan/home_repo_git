@@ -3,9 +3,6 @@ import { ref, onMounted, onBeforeUnmount, defineAsyncComponent, h } from 'vue'
 import Icon from './components/Icon.vue'
 import Toast from './components/Toast.vue'
 import VoicePanel from './components/VoicePanel.vue'
-import ItemList from './components/ItemList.vue'
-import RecordsPanel from './components/RecordsPanel.vue'
-import SettingsPanel from './components/SettingsPanel.vue'
 import Login from './components/Login.vue'
 import { api } from './api'
 import { auth, checkAuth } from './composables/useAuth'
@@ -15,13 +12,17 @@ import { TABS, useNav } from './composables/useNav'
 const { revision } = useInventoryStore()
 const { nav, go } = useNav()
 
-// The space page drags in three.js + the 2D editor that no other tab needs. Load it only
-// when first opened; <keep-alive> then preserves its scene across tab switches.
-const BuildingPanel = defineAsyncComponent({
-  loader: () => import('./components/BuildingPanel.vue'),
-  loadingComponent: () => h('div', { class: 'skeleton rounded-xl', style: 'height: 60vh' }),
+// 除语音页外都按标签懒加载: 首屏只解析语音页要的代码, 旧设备 (如 iPad 2019) 打开快得多。
+// 空间页还额外拖着 three.js + 2D 编辑器。<keep-alive> 让切回来的标签保留状态。
+const lazyTab = (name, skeletonHeight) => defineAsyncComponent({
+  loader: () => import(`./components/${name}.vue`),
+  loadingComponent: () => h('div', { class: 'skeleton rounded-xl', style: { height: skeletonHeight } }),
   delay: 150,
 })
+const ItemList = lazyTab('ItemList', '60vh')
+const BuildingPanel = lazyTab('BuildingPanel', '60vh')
+const RecordsPanel = lazyTab('RecordsPanel', '40vh')
+const SettingsPanel = lazyTab('SettingsPanel', '40vh')
 
 const settings = ref(null)
 
