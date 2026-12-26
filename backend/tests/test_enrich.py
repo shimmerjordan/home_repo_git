@@ -12,6 +12,7 @@ from unittest import mock
 
 os.environ.setdefault("CONFIG_PATH", os.path.join(tempfile.mkdtemp(), "config.json"))
 os.environ.setdefault("DATABASE_URL", "sqlite://")
+os.environ["AUTH_DISABLED"] = "1"                 # 这里测的不是登录
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fastapi.testclient import TestClient                         # noqa: E402

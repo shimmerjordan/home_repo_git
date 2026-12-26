@@ -19,6 +19,12 @@ services:
       # 本机开发时 start.sh 会自动探测 IP 塞进 LAN_IP, 不用管这两个。
       - LAN_HOSTS=${LAN_HOSTS:-}
       - LAN_IP=${LAN_IP:-}
+      # 打开要先登录: 账号 admin, 初始口令 admin, 第一次登录必须换掉。
+      # 只在家里局域网用、不想登录就设 AUTH_DISABLED=1。
+      - AUTH_DISABLED=${AUTH_DISABLED:-0}
+      # 外面还套着一层你自己的反代 (nginx / Cloudflare Tunnel) 时设 1, 登录限流才能按
+      # 真实来源分开算。直接暴露端口时保持 0, 否则来访者能伪造来源绕过限流。
+      - TRUST_PROXY=${TRUST_PROXY:-0}
     ports:
       # HTTP 入口: 本机访问 / 下载 CA 证书 (http://<ip>:8080/ca.crt)
       - "${HTTP_PORT:-8080}:80"

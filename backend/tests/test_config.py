@@ -7,6 +7,7 @@ from pathlib import Path
 
 os.environ.setdefault("CONFIG_PATH", os.path.join(tempfile.mkdtemp(), "config.json"))
 os.environ.setdefault("DATABASE_URL", "sqlite://")
+os.environ["AUTH_DISABLED"] = "1"                 # 这里测的不是登录
 
 import _fixtures  # noqa: F401,E402
 

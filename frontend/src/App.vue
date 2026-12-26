@@ -6,7 +6,9 @@ import VoicePanel from './components/VoicePanel.vue'
 import ItemList from './components/ItemList.vue'
 import RecordsPanel from './components/RecordsPanel.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
+import Login from './components/Login.vue'
 import { api } from './api'
+import { auth, checkAuth } from './composables/useAuth'
 import { useInventoryStore } from './composables/useInventoryStore'
 import { TABS, useNav } from './composables/useNav'
 
@@ -26,7 +28,10 @@ const settings = ref(null)
 async function loadSettings() {
   try { settings.value = await api.getSettings() } catch (e) { console.warn(e) }
 }
-onMounted(loadSettings)
+onMounted(async () => {
+  await checkAuth()
+  if (!auth.locked && !auth.mustChange) loadSettings()
+})
 
 // Fullscreen toggle — modern API + iOS webkit fallback. iPad Safari < 16.4 has no
 // real fullscreen, so on those devices we toggle a CSS class to hide the page chrome.
@@ -89,7 +94,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="min-h-full bg-slate-100">
+  <Login v-if="auth.locked || auth.mustChange" />
+  <div v-else-if="auth.checked" class="min-h-full bg-slate-100">
     <header class="sticky top-0 z-10 bg-white border-b border-slate-200" style="padding-top: env(safe-area-inset-top)">
       <div class="mx-auto w-full max-w-[1440px] h-14 px-1 sm:px-4 flex items-center gap-3">
         <div class="hidden md:flex items-center gap-2.5 shrink-0">

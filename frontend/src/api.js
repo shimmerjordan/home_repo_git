@@ -1,9 +1,13 @@
+import { lock, requireNewPassword } from './composables/useAuth'
+
 // In dev (vite) we go through the /api proxy. In prod (nginx) /api is reverse-proxied to backend.
 const BASE = ''
 
 // 报错统一成 "409 Conflict: 响应内容", 给人看之前由 useToast 的 reason() 取出那句话
 async function send(path, opts) {
   const res = await fetch(BASE + path, opts)
+  if (res.status === 401 && res.headers.get('x-login-required')) lock()
+  if (res.status === 403 && res.headers.get('x-password-change')) requireNewPassword()
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}: ${await res.text().catch(() => '')}`)
   return res
 }
@@ -27,6 +31,12 @@ function qs(params = {}) {
 }
 
 export const api = {
+
+  // 登录和改口令
+  login: (username, password) => request('/api/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
+  changePassword: (oldPassword, newPassword) =>
+    request('/api/auth/password', { method: 'POST', body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }) }),
+  logout: () => request('/api/auth/logout', { method: 'POST' }),
 
   // items
   listItems: (params = {}) => request(`/api/items${qs(params)}`),

@@ -25,6 +25,7 @@ import urllib.parse
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
+from .. import auth
 from ..config import store
 from ..database import get_db
 from ..services import botflow
@@ -71,6 +72,10 @@ async def webhook(request: Request, db: Session = Depends(get_db)):
 
     ts = request.query_params.get("timestamp")
     sign = request.query_params.get("sign")
+    # 这个回调不走登录会话, 开着登录时它只能靠加签把门。
+    if auth.enabled() and not dt_cfg.sign_secret:
+        app_log.warning("dingtalk: 开着登录但没配加签密钥, 拒绝回调")
+        raise HTTPException(401, "Sign secret required")
     if dt_cfg.sign_secret:
         if not _verify_signature(ts or "", sign or "", dt_cfg.sign_secret):
             app_log.warning("dingtalk: signature rejected from %s", request.client.host if request.client else "?")

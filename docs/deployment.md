@@ -37,6 +37,45 @@ Release 页那份 `compose.yml` 的 `image` **钉死版本号**(发布流水线�
 | `HTTP_PORT` | `8080` | HTTP 端口 |
 | `APP_PORT` | `8443` | HTTPS 端口 |
 | `TZ` | `Asia/Shanghai` | 时区 |
+| `AUTH_DISABLED` | `0` | 设 `1` = 不用登录(只在家里局域网用时),见下面「登录」 |
+| `TRUST_PROXY` | `0` | 外面还有一层自己的反代时设 `1`,登录限流按真实来源分开算 |
+
+### 登录
+
+默认账号 `admin`、口令 `admin`,**第一次登录会要求换掉**(至少 8 位),换掉之前别的接口都用不了。
+
+- 改口令、退出:设置 › 账号。改口令后别的设备要重新登录
+- 一直在用就一直续,闲置 90 天才要重输
+- 忘了口令:删掉 `data/auth.json`,马上回到 admin/admin(之前的会话一并作废),不用重启
+- 同一来源 5 分钟内输错 5 次、所有来源 10 分钟内合计输错 50 次,就暂时不让登录(已经登录的设备不受影响)
+- 除了健康检查、登录接口和钉钉回调,后端接口一律要登录;网页本身的静态文件不挡
+- 钉钉回调靠加签校验:开着登录时**必须**配加签密钥,否则回调一律拒绝
+- 只在家里局域网用、不想登录:`.env` 里写 `AUTH_DISABLED=1`
+
+命令行查诊断接口要先登录拿 cookie(本文后面的 `curl -b /tmp/c …` 都是指它):
+
+```bash
+curl -s -c /tmp/c -H 'Content-Type: application/json' -d '{"username":"admin","password":"你的口令"}' http://127.0.0.1:8080/api/auth/login
+curl -s -b /tmp/c http://127.0.0.1:8080/api/diag
+```
+
+### 放到公网上
+
+**先登录把初始口令换掉,再开公网访问**:初始口令人人都知道,谁先到谁改。
+
+- 外层必须是 HTTPS(口令随请求体发送)
+- `.env` 里写 `TRUST_PROXY=1`,登录限流才按真实来源分开算
+- 自己的 nginx 反代要覆盖来访者自带的转发头:
+
+  ```nginx
+  proxy_set_header Host $host;
+  proxy_set_header X-Forwarded-For $remote_addr;
+  proxy_set_header X-Forwarded-Proto $scheme;
+  client_max_body_size 25m;
+  proxy_read_timeout 300s;
+  ```
+
+- 用 Cloudflare Tunnel 的话,ingress 直接指到 `http://127.0.0.1:8080`。接口响应已带 `Cache-Control: no-store`,不要给这个域名加 “Cache Everything” 规则
 
 ### B. 从源码编译
 
@@ -83,7 +122,7 @@ docker compose down --remove-orphans                # 停掉旧的两个容器
 
 ```bash
 docker compose ps                              # storage-app 应为 healthy
-curl -s localhost:8080/api/diag | head -c 300  # 物品/位置/流水条数应与迁移前一致
+curl -s -b /tmp/c localhost:8080/api/diag | head -c 300  # 物品/位置/流水条数应与迁移前一致(要先登录,见「登录」)
 ```
 
 旧镜像可以清了:`docker image prune`。
@@ -238,7 +277,7 @@ npm run thumbs    # 改了家具模型或目录之后, 重拍目录里的小图 
 | 多物品操作漏条目 | `max_tokens` 别低于 2048,详见 [`docs/voice.md`](voice.md#max_tokens-别调小) |
 | 存入新物品被并到别人头上 | 默认已开"改库存前让我逐条确认",在那一条里把"记到"改成新建 |
 | 说处境推荐得不准 | 换大一点的模型最管用;其次把备注写清楚("防水创可贴""骑行用"),模型看得到备注的前 24 个字。想量一下,见 [`docs/voice.md`](voice.md#准确度评测台-backendeval) 的 `--live` |
-| 飞书跑久了不响应 | `curl -s localhost:8080/api/diag \| jq .feishu`;长连接会自愈,别反复重启容器 |
+| 飞书跑久了不响应 | `curl -s -b /tmp/c localhost:8080/api/diag \| jq .feishu`(先[登录](#登录));长连接会自愈,别反复重启容器 |
 | 没有结果朗读 | 看「设置 → 语音」的"把回答念出来"和语音页的"念出回答"(只管这一台);iOS 偶尔需要触屏一次唤醒 speechSynthesis |
 | 钉钉机器人没反应 | 看 [`docs/bots/dingtalk.md`](bots/dingtalk.md);最常见是公网不可达 |
 | Telegram bot 不工作 | NAS 网络可能连不上 telegram.org,需要代理;看 [`docs/bots/telegram.md`](bots/telegram.md) |

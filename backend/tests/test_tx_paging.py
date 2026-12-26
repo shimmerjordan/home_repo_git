@@ -24,6 +24,7 @@ from datetime import datetime
 os.environ.setdefault("CONFIG_PATH", os.path.join(tempfile.mkdtemp(), "config.json"))
 _DB = os.path.join(tempfile.mkdtemp(), "paging.db")
 os.environ["DATABASE_URL"] = f"sqlite:///{_DB}"
+os.environ["AUTH_DISABLED"] = "1"                 # 这里测的不是登录
 
 import sys                                                        # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

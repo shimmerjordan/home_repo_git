@@ -2,6 +2,17 @@
 
 完整 OpenAPI 文档: `http://<host>:8080/docs` (FastAPI 自动生成,nginx 反代)
 
+## 登录
+
+默认开着,账号 `admin`、初始口令 `admin`;设 `AUTH_DISABLED=1` 才关(见[部署文档](deployment.md#登录))。没带有效会话时,其余接口回 `401` 并带响应头 `X-Login-Required: 1`;口令还是初始的时候回 `403` 并带 `X-Password-Change: 1`。接口响应一律带 `Cache-Control: no-store`。
+
+| Method | Path | 说明 |
+|---|---|---|
+| GET | `/api/auth/status` | `{enabled, ok, must_change}`:有没有开登录、当前会话是否有效、是否还得换初始口令 |
+| POST | `/api/auth/login` | `{username, password}` → 种下会话 cookie,回 `{ok, must_change}`。不对 `401`,试错太多 `429`(带 `Retry-After`) |
+| POST | `/api/auth/password` | `{old_password, new_password}`:换口令,新口令至少 8 位;还是初始口令时不用给 `old_password`。别的设备的会话随之失效 |
+| POST | `/api/auth/logout` | 清掉本设备的会话 |
+
 ## 核心 CRUD
 
 | Method | Path | 说明 |

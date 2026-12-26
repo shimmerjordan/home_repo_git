@@ -15,7 +15,7 @@ export const TABS = [
 // 有小节的标签, 第一个是默认
 const VIEWS = {
   records: ['moves', 'changes'],
-  settings: ['ai', 'voice', 'bots', 'https', 'backup', 'diag'],
+  settings: ['ai', 'voice', 'bots', 'https', 'backup', 'account', 'diag'],
 }
 
 // 以前是 9 个标签, 收藏夹里的旧链接要继续能用

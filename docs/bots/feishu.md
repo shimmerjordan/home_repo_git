@@ -133,7 +133,7 @@ lark-oapi 1.4.15 的 `ws/client.py` 有几个坑, 叠起来的效果就是"跑�
 | 在群里 @ 没反应 | 权限里有没有 `im:message.group_at_msg`;事件里有没有 `im.message.receive_v1` |
 | 收到消息但不回 | 看 SDK error 日志;权限里要有 `im:message` 才能 send |
 | 日志刷 `3001 registered too many conns` | 飞书侧连接数顶到上限了。现在会自动走 5~30 分钟长退避慢慢等它回落, **不要手动反复重启容器** —— 每次重启都会再占一条连接, 越重启越好不了。看 `GET /api/diag` 的 `feishu.next_retry_in_s` 等着就行 |
-| 机器人突然不响应了 (以前只能重启容器) | `curl -s localhost:8080/api/diag \| jq .feishu` 看 `connected` / `uptime_s` / `consecutive_failures` / `next_retry_in_s`。判死是 90s 粒度, 正常情况会自愈 |
+| 机器人突然不响应了 (以前只能重启容器) | `curl -s -b /tmp/c localhost:8080/api/diag \| jq .feishu`(先[登录](../deployment.md#登录))看 `connected` / `uptime_s` / `consecutive_failures` / `next_retry_in_s`。判死是 90s 粒度, 正常情况会自愈 |
 
 ## 参考
 

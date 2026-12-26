@@ -5,8 +5,10 @@ import time
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
+from . import auth
 from .database import Base, engine
 from .routers import audit as audit_router
+from .routers import auth as auth_router
 from .routers import backup as backup_router
 from .routers import diag as diag_router
 from .routers import dingtalk as dingtalk_router
@@ -56,6 +58,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(auth_router.router)
 app.include_router(items_router.router)
 app.include_router(items_router.recent_router)
 app.include_router(locations_router.router)
@@ -68,6 +71,10 @@ app.include_router(diag_router.router)
 app.include_router(audit_router.router)
 app.include_router(dingtalk_router.router)
 app.include_router(backup_router.router)
+
+
+# 整站登录 (AUTH_DISABLED=1 时放行)。在 access_log 之前注册, 被挡下的请求也记得到。
+app.middleware("http")(auth.guard)
 
 
 @app.middleware("http")
@@ -93,6 +100,10 @@ def health():
 @app.on_event("startup")
 async def _startup():
     app_log.info("Voice Storage backend started")
+    if not auth.enabled():
+        app_log.warning("登录已关闭 (AUTH_DISABLED=1): 谁连得上谁能用, 别放公网")
+    elif auth.is_default():
+        app_log.warning("登录口令还是初始的 admin/admin, 登录后会要求改掉")
     # Telegram long-polling worker — only does anything when settings.telegram.enabled
     # is true. Starts the asyncio task either way so reload() works the moment
     # the user flips the toggle.
