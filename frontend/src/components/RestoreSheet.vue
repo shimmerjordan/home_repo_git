@@ -18,7 +18,7 @@ const emit = defineEmits(['close', 'restored'])
 const store = useInventoryStore()
 store.loadAll().catch(() => {})                         // 只为了说一句现在有多少种, 读不到就不说
 
-const TARGETS = { database: '物品、位置和全部记录', settings: '设置，包括各种密钥', logs: '系统日志' }
+const TARGETS = { database: '物品、位置和全部记录', settings: '设置，包括各种密钥', logs: '系统日志', access: '登录口令和本地根证书' }
 const file = ref(null)
 const locked = ref(false), pass = ref('')
 const inside = ref(null), picks = ref([])               // inside: 服务端说的里面有什么
@@ -36,7 +36,8 @@ async function look() {
   try {
     const got = await send(true)
     if (mine !== turn) return
-    picks.value = got.available.includes('database') ? ['database'] : []
+    // 整机导出是拿来搬家的, 默认全恢复; 平常的备份默认只恢复库存
+    picks.value = got.manifest.kind === 'full' ? [...got.available] : got.available.includes('database') ? ['database'] : []
     inside.value = got
   } catch (e) {
     if (mine !== turn) return
@@ -74,11 +75,13 @@ function close() { if (!busy.value) emit('close') }     // 已经在换数据了
 const has = (k) => inside.value.available.includes(k)
 const note = computed(() => {
   const at = inside.value?.manifest.created_at
-  return [file.value?.name, file.value && at && `${day(at)} ${clock(at)} 备份的`].filter(Boolean).join('，')
+  const how = inside.value?.manifest.kind === 'full' ? '导出' : '备份'
+  return [file.value?.name, file.value && at && `${day(at)} ${clock(at)} ${how}的`].filter(Boolean).join('，')
 })
 function about(k) {
   if (!has(k)) return '这份备份里没有'
   if (k === 'settings' && inside.value.manifest.source === 'miniprogram') return '小程序只存了模型和网盘这几项，其余的设置不动'
+  if (k === 'access') return '换完要用原来那台的口令重新登录；根证书重启容器后生效'
   if (k !== 'database') return ''
   const { items, locations, transactions } = inside.value.counts, now = store.items.value.length
   return `备份里有 ${items} 种物品、${locations} 个位置、${transactions} 条取放记录${now ? `，现在的 ${now} 种会整个换掉` : ''}`
@@ -93,7 +96,7 @@ function about(k) {
       <p class="mb-4 flex items-start gap-2 text-sm leading-6 text-amber-900"><Icon name="alert" :size="18" class="mt-[3px]" />选中的内容会换成备份里的。开始前服务端会先把现在的数据存一份。</p>
       <fieldset :disabled="busy">
         <legend class="field">恢复哪些</legend>
-        <label v-for="k in ['database', 'settings', 'logs'].filter((x) => targets.includes(x))" :key="k" :class="['check !items-start py-2', !has(k) && '!cursor-default !text-slate-500']">
+        <label v-for="k in ['database', 'settings', 'logs', 'access'].filter((x) => targets.includes(x) && (x !== 'access' || has(x)))" :key="k" :class="['check !items-start py-2', !has(k) && '!cursor-default !text-slate-500']">
           <input v-model="picks" type="checkbox" class="mt-px" :value="k" :disabled="!has(k)" />
           <span class="min-w-0"><span class="block leading-5">{{ TARGETS[k] }}</span><span v-if="about(k)" class="hint block">{{ about(k) }}</span></span>
         </label>

@@ -209,7 +209,7 @@ async def _gate(request: Request, call_next):
     if path != CHANGE_PATH and is_default():
         return JSONResponse({"detail": "请先改掉初始口令"}, status_code=403, headers={"X-Password-Change": "1"})
     response = await call_next(request)
-    # 改口令那一个请求自己会发新 cookie
-    if seconds > RENEW_AFTER and path != CHANGE_PATH:
+    # 这个请求可能换掉了口令或会话密钥 (改口令、导入整机数据): 旧会话已经作废, 就不能再续
+    if seconds > RENEW_AFTER and age(request.cookies.get(COOKIE, "")) is not None:
         set_cookie(response, request)
     return response

@@ -137,4 +137,10 @@ export const api = {
     }),
   restoreBackupUpload: (file, targets, passphrase = '', dryRun = false) =>
     upload('/api/backup/restore-upload', { file, passphrase, targets: (targets || []).join(','), dry_run: dryRun }),
+  // 整机导出 (换服务器用); 导入走上面的 restoreBackupUpload
+  exportAll: async () => {
+    const res = await send('/api/backup/export-all')
+    const name = res.headers.get('content-disposition')?.match(/filename="([^"]+)"/)?.[1] || 'storage-all.zip'
+    return { blob: await res.blob(), name }
+  },
 }

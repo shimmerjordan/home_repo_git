@@ -7,6 +7,8 @@
   - **GFS 分层保留** apply_gfs: 纯函数, 按文件名时间戳分日/周/月桶。
   - **可选 AES-256 加密** (cryptography, 缺库时备份报错而非静默明文)。
   - **WebDAV 用 webdav4 库** (缺库时友好报错)。
+  - **整机导出** build_full_export: 网盘备份能备的全部, 再加登录口令、会话密钥和本地根证书 (换服务器用)。
+    导入走同一个 restore, 多一项 "access"。这几样从不进网盘备份。
   - 调度器 start()/reload()/stop() 照搬 services/telegram.py 的 asyncio 模式。
 """
 from __future__ import annotations
@@ -26,6 +28,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .. import auth
 from ..config import CONFIG_PATH, AppConfig, WebDAVConfig, store
 from ..database import engine
 from .logbuffer import LOG_DIR, app_log
@@ -148,14 +151,33 @@ COMPONENTS: dict[str, tuple[str, Any]] = {
 }
 
 
+# 登录和证书 (数据目录里的相对路径 -> 权限)。只进整机导出, 不进网盘备份。
+# 服务器证书不带: 启动时会用根证书按新机器的地址重签。
+ACCESS_FILES = {"auth.json": 0o600, "session.key": 0o600,
+                "certs/ca.crt": 0o644, "certs/ca.key": 0o600, "certs/ca.srl": 0o644}
+
+
+def _collect_access(zf: zipfile.ZipFile) -> list[str]:
+    # 不要求登录时这个接口谁都能调: 口令摘要和根证书私钥不能交出去
+    if not auth.enabled():
+        return []
+    written = []
+    for rel in ACCESS_FILES:
+        path = CONFIG_PATH.parent / rel
+        if path.is_file():
+            zf.writestr(f"access/{rel}", path.read_bytes())
+            written.append(f"access/{rel}")
+    return written
+
+
 # ----------------------------------------------------------------------------- 打包 / 加密
-def _build_zip(components: list[str]) -> tuple[bytes, dict]:
+def _build_zip(components: list[str], access: bool = False) -> tuple[bytes, dict]:
     buf = io.BytesIO()
     files: dict[str, dict] = {}
     selected = [c for c in components if c in COMPONENTS]
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for key in selected:
-            _label, collect = COMPONENTS[key]
+        collectors = [COMPONENTS[key][1] for key in selected] + ([_collect_access] if access else [])
+        for collect in collectors:
             for arc in collect(zf):
                 # sha256 记录进 manifest 供恢复时校验。
                 files[arc] = {"sha256": hashlib.sha256(zf.read(arc)).hexdigest()}
@@ -165,9 +187,17 @@ def _build_zip(components: list[str]) -> tuple[bytes, dict]:
             "created_at": datetime.now().isoformat(timespec="seconds"),
             "components": selected,
             "files": files,
+            **({"kind": "full"} if access else {}),
         }
         zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
     return buf.getvalue(), manifest
+
+
+def build_full_export() -> bytes:
+    """整机导出, 换服务器用。里面有口令摘要、会话密钥和各种接口密钥。"""
+    data, _manifest = _build_zip(list(COMPONENTS), access=True)
+    app_log.info("backup: 整机导出 %d bytes", len(data))
+    return data
 
 
 # 加密文件头: magic(5) + salt(16) + nonce(12) + ciphertext。
@@ -405,12 +435,12 @@ def delete_backup(name: str, cfg: WebDAVConfig | None = None) -> None:
 
 
 # ----------------------------------------------------------------------------- 恢复
-RESTORE_TARGETS = ("settings", "database", "logs")
+RESTORE_TARGETS = ("settings", "database", "logs", "access")
 
 
-def local_snapshot(why: str) -> str:
+def local_snapshot(why: str, access: bool = False) -> str:
     """会改动一大片数据的操作 (恢复备份、导入表格) 动手之前, 先把当前 DB + config
-    存到 data/_pre_<why>_<ts>/, 以便回滚。"""
+    存到 data/_pre_<why>_<ts>/, 以便回滚。access: 登录和证书也要换时一起存。"""
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     dest = _data_dir() / f"_pre_{why}_{ts}"
     dest.mkdir(parents=True, exist_ok=True)
@@ -419,6 +449,11 @@ def local_snapshot(why: str) -> str:
         (dest / "storage.db").write_bytes(snap)
     if CONFIG_PATH.exists():
         shutil.copy2(CONFIG_PATH, dest / "config.json")
+    for rel in ACCESS_FILES if access else ():
+        path = CONFIG_PATH.parent / rel
+        if path.is_file():
+            (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, dest / rel)
     app_log.info("backup: 动手前的快照已存到 %s", dest)
     return str(dest)
 
@@ -436,7 +471,7 @@ def _open_archive(blob: bytes, passphrase: str) -> zipfile.ZipFile:
 
 def restore(archive_bytes: bytes, passphrase: str = "",
             targets: list[str] | None = None, dry_run: bool = False) -> dict:
-    """从备份包恢复。targets 选择恢复哪些: settings / database / logs。
+    """从备份包恢复。targets 选择恢复哪些: settings / database / logs / access (整机导出才有)。
     自动识别加密包并解密; 恢复前先本地快照。
 
     先把要用的全读出来验过再动手: 以前是设置都换掉了才发现包里没有库, 恢复了一半。
@@ -447,6 +482,7 @@ def restore(archive_bytes: bytes, passphrase: str = "",
         manifest = json.loads(zf.read("manifest.json")) if "manifest.json" in names else {}
         settings = _read_settings(zf.read("config.json")) if "config.json" in names else None
         logs = {Path(n).name: zf.read(n) for n in names if n.startswith("logs/") and not n.endswith("/")}
+        access = _read_access(zf, names)
         if "db/storage.db" in names:
             library = zf.read("db/storage.db")                  # 主道: 裸 SQLite 快照 (NAS 版备份)
         elif {"data/items.json", "data/locations.json"} <= names:
@@ -455,14 +491,14 @@ def restore(archive_bytes: bytes, passphrase: str = "",
             library = None
     counts = _count_rows(library) if library else {}
     if dry_run:
-        inside = {"settings": settings, "database": library, "logs": logs}
+        inside = {"settings": settings, "database": library, "logs": logs, "access": access}
         return {"ok": True, "dry_run": True, "available": [t for t in RESTORE_TARGETS if inside[t]],
                 "counts": counts, "manifest": manifest}
     if "database" in targets and not library:
         # 只勾了流水/审计组件的包恢复不了库。明确报错, 不能静默跳过, 否则用户会以为恢复成功了。
         raise ValueError("这份备份里没有物品和位置, 恢复不了库存。它可能只勾选了流水、改动记录或者设置")
 
-    snapshot = local_snapshot("restore")
+    snapshot = local_snapshot("restore", access="access" in targets and bool(access))
     restored: list[str] = []
     if "settings" in targets and settings:
         # 小程序只存了模型、识别和网盘那几项, 其余的保留现在的
@@ -475,10 +511,45 @@ def restore(archive_bytes: bytes, passphrase: str = "",
         for name, raw in logs.items():
             (LOG_DIR / name).write_bytes(raw)
         restored.append("logs")
+    if "access" in targets and access:
+        # 放在最后: 前面哪一步出错, 登录都还是原来的, 能进来重试
+        for rel, raw in access.items():
+            _put(CONFIG_PATH.parent / rel, raw, ACCESS_FILES[rel])
+        restored.append("access")
 
     app_log.info("backup: 恢复完成 targets=%s manifest=%s", restored, manifest.get("created_at"))
     return {"ok": True, "restored": restored, "snapshot": snapshot,
             "counts": counts, "manifest": manifest}
+
+
+def _read_access(zf: zipfile.ZipFile, names: set[str]) -> dict[str, bytes]:
+    """整机导出里的登录和根证书; 读不懂的登录信息让整个恢复作废, 免得换完谁都登不进。"""
+    got = {rel: zf.read(f"access/{rel}") for rel in ACCESS_FILES if f"access/{rel}" in names}
+    if "auth.json" in got:
+        try:
+            record = json.loads(got["auth.json"])
+            bytes.fromhex(record["salt"])
+            bytes.fromhex(record["hash"])
+            if int(record["iterations"]) < 1:
+                raise ValueError
+        except (ValueError, TypeError, KeyError):
+            raise ValueError("包里的登录信息读不懂, 什么都没有恢复")
+    if len(got.get("session.key", b"")) < 32:
+        got.pop("session.key", None)
+    if not {"certs/ca.crt", "certs/ca.key"} <= got.keys():          # 半套根证书没法签
+        for rel in ("certs/ca.crt", "certs/ca.key", "certs/ca.srl"):
+            got.pop(rel, None)
+    return got
+
+
+def _put(path: Path, data: bytes, mode: int) -> None:
+    """整个文件一次换上, 权限在换上之前定好。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "wb") as f:
+        f.write(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
 
 
 def _read_settings(raw: bytes) -> dict:

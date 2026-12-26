@@ -1,6 +1,8 @@
 """WebDAV 备份的 REST 接口。路由风格照搬 routers/settings.py。"""
 from __future__ import annotations
 
+from datetime import datetime
+
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel
@@ -48,6 +50,14 @@ def update_backup_settings(patch: WebDAVConfigPatch):
     except Exception:
         pass
     return _redacted_webdav()
+
+
+@router.get("/export-all")
+def export_all():
+    """整机导出, 换服务器用; 在新服务器上从 /restore-upload 导进去。"""
+    name = f"storage-all-{datetime.now():%Y%m%d-%H%M%S}.zip"
+    return Response(content=backup.build_full_export(), media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 @router.post("/test")

@@ -205,6 +205,32 @@ class AuthTest(unittest.TestCase):
             self.assertEqual(await self._status(c, old), 401)
         self._run(go)
 
+    def test_export_and_import_of_everything(self):
+        """整机导入换掉了口令和会话密钥: 这一次请求不能顺手把旧会话续成新的。"""
+        async def go(c):
+            self.assertEqual((await c.get("/api/backup/export-all")).status_code, 401)
+            await self._login(c, "admin")
+            await self._change(c, PASSWORD)
+            got = await c.get("/api/backup/export-all")
+            self.assertEqual(got.status_code, 200)
+            self.assertIn("storage-all-", got.headers["content-disposition"])
+            self.assertEqual(got.headers["cache-control"], "no-store")
+            package = got.content
+
+            await self._change(c, "another password", PASSWORD)
+            day_old = self.auth.issue(time.time() - self.auth.RENEW_AFTER - 60)
+            c.cookies.clear()
+            r = await c.post("/api/backup/restore-upload", files={"file": ("all.zip", package)},
+                             data={"targets": "access"}, headers={"cookie": f"{self.auth.COOKIE}={day_old}"})
+            self.assertEqual((r.status_code, r.json()["restored"]), (200, ["access"]))
+            self.assertNotIn("set-cookie", r.headers)
+            self.assertEqual(await self._status(c, day_old), 401)
+            c.cookies.clear()
+            self.assertEqual((await self._login(c, "another password")).status_code, 401)
+            self.assertEqual((await self._login(c, PASSWORD)).status_code, 200)
+
+        self._run(go)
+
     def test_old_session_is_renewed(self):
         self.auth.set_password(PASSWORD)
 

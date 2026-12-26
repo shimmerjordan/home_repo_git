@@ -8,6 +8,7 @@ import RestoreSheet from './RestoreSheet.vue'
 import SecretField from './SecretField.vue'
 import { api } from '../api'
 import { saveFile } from '../composables/browser'
+import { lock } from '../composables/useAuth'
 import { useInventoryStore } from '../composables/useInventoryStore'
 import { useSettingsForm } from '../composables/useSettingsForm'
 import { fail, notify, reason } from '../composables/useToast'
@@ -82,11 +83,27 @@ async function test() {
   } finally { testing.value = false }
 }
 
+// ---- 换服务器 ----
+const exporting = ref(false)
+async function exportAll() {
+  exporting.value = true
+  try {
+    const { blob, name } = await api.exportAll()
+    saveFile(blob, name)
+    notify(`已导出 ${size(blob.size)}。里面有密钥和登录信息，搬完记得删掉`)
+  } catch (e) { fail('导出失败', e) } finally { exporting.value = false }
+}
+
 // ---- 恢复 ----
-const restoring = ref(null)           // { row } 或 { row: null }(从文件)
+const restoring = ref(null)           // { row } 或 { row: null }(从文件); full = 从「导入全部数据」打开的
 async function restored(kinds) {
   restoring.value = null
   store.invalidate()
+  if (kinds.includes('access')) {     // 口令和会话密钥都换了, 这边的登录已经作废
+    notify('登录口令换成原来那台的了，请重新登录')
+    lock()
+    return
+  }
   if (kinds.includes('settings')) { await loadSettings(); savedAt.value += 1 } else loadRows()
 }
 
@@ -148,6 +165,17 @@ const auto = computed({
         </li>
       </ul>
       <button v-if="rows && rows.length > shown.length" type="button" class="btn btn-ghost w-full border-t border-slate-200 !rounded-t-none" @click="showAll = true">显示全部 {{ rows.length }} 份</button>
+    </section>
+
+    <section class="card flex flex-wrap items-center gap-2 p-4 sm:px-5">
+      <div class="min-w-[12rem] flex-1">
+        <h3 class="text-sm font-semibold text-slate-900">换服务器</h3>
+        <p class="hint">整台的数据打成一个文件：库存、设置和密钥、登录口令、本地根证书。文件里有密钥，搬完记得删掉。</p>
+      </div>
+      <button type="button" class="btn btn-ghost" @click="restoring = { row: null, full: true }"><Icon name="upload" :size="18" />导入全部数据</button>
+      <button type="button" class="btn btn-secondary" :disabled="exporting" @click="exportAll">
+        <Icon name="download" :size="18" />{{ exporting ? '正在打包…' : '导出全部数据' }}
+      </button>
     </section>
 
     <div class="card divide-y divide-slate-200">
@@ -214,6 +242,6 @@ const auto = computed({
       </section>
     </div>
 
-    <RestoreSheet v-if="restoring" :title="restoring.row ? `恢复到 ${when(restoring.row.name)}` : '从备份文件恢复'" :name="restoring.row?.name" :targets="backup.targets" @close="restoring = null" @restored="restored" />
+    <RestoreSheet v-if="restoring" :title="restoring.row ? `恢复到 ${when(restoring.row.name)}` : restoring.full ? '导入全部数据' : '从备份文件恢复'" :name="restoring.row?.name" :targets="backup.targets" @close="restoring = null" @restored="restored" />
   </div>
 </template>

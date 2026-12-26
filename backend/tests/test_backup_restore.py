@@ -19,7 +19,7 @@ from sqlalchemy.orm import sessionmaker
 
 import _fixtures  # noqa: F401  (sys.path 注入)
 
-from app import database, migrations, models
+from app import auth, database, migrations, models
 from app.config import ConfigStore
 from app.services import backup, feishu, telegram
 from app.services.inventory import serialize_item, serialize_location, serialize_transaction
@@ -122,6 +122,74 @@ class RestoreTest(unittest.TestCase):
             with self.subTest(said), self.assertRaisesRegex(ValueError, said):
                 backup.restore(package, passphrase)
             self.assertEqual((self.names(), self.store.get().llm.model), (["恢复前就有的"], "现在的模型"))
+
+    def server(self, password: str, fill: bytes) -> None:
+        """数据目录里放上一台服务器的登录和证书。"""
+        (self.dir / "certs").mkdir(exist_ok=True)
+        record = {"salt": "ab" * 16, "iterations": 1000, "hash": auth._digest(password, "ab" * 16, 1000)}
+        (self.dir / "auth.json").write_text(json.dumps(record))
+        (self.dir / "session.key").write_bytes(fill * 32)
+        for name in ("ca.crt", "ca.key", "ca.srl", "server.key", "server.crt"):
+            (self.dir / "certs" / name).write_bytes(fill + b" " + name.encode())
+
+    def test_full_export_moves_login_and_certificates(self):
+        self.server("old server password", b"A")
+        (self.dir / "app.log").write_text("旧服务器的日志")
+        with mock.patch.dict(os.environ, {"AUTH_DISABLED": ""}):
+            package = backup.build_full_export()
+        with zipfile.ZipFile(io.BytesIO(package)) as zf:
+            self.assertEqual(json.loads(zf.read("manifest.json"))["kind"], "full")
+            self.assertEqual(sorted(n for n in zf.namelist() if n.startswith("access/")),
+                             ["access/auth.json", "access/certs/ca.crt", "access/certs/ca.key",
+                              "access/certs/ca.srl", "access/session.key"])
+
+        self.server("new server password", b"B")
+        with self.Session() as db:
+            db.add(models.Item(name="搬家后会被换掉的", quantity=1))
+            db.commit()
+        seen = backup.restore(package, dry_run=True)
+        self.assertIn("access", seen["available"])
+        self.assertEqual((self.dir / "session.key").read_bytes(), b"B" * 32)
+
+        got = backup.restore(package)
+        self.assertEqual(got["restored"], ["settings", "database", "logs", "access"])
+        self.assertEqual(self.names(), ["恢复前就有的"])
+        record = json.loads((self.dir / "auth.json").read_text())
+        self.assertEqual(record["hash"], auth._digest("old server password", "ab" * 16, 1000))
+        self.assertEqual((self.dir / "session.key").read_bytes(), b"A" * 32)
+        self.assertEqual((self.dir / "certs" / "ca.key").read_bytes(), b"A ca.key")
+        self.assertEqual((self.dir / "certs" / "server.key").read_bytes(), b"B server.key")   # 启动时用根证书重签
+        for name in ("auth.json", "session.key", "certs/ca.key"):
+            self.assertEqual((self.dir / name).stat().st_mode & 0o777, 0o600, name)
+        # 换之前的那一套留了底
+        self.assertEqual((Path(got["snapshot"]) / "session.key").read_bytes(), b"B" * 32)
+        self.assertEqual((Path(got["snapshot"]) / "certs" / "ca.key").read_bytes(), b"B ca.key")
+
+    def test_login_is_only_touched_when_asked_and_readable(self):
+        self.server("old server password", b"A")
+        with mock.patch.dict(os.environ, {"AUTH_DISABLED": ""}):
+            package = backup.build_full_export()
+        self.server("new server password", b"B")
+
+        got = backup.restore(package, targets=["database"])
+        self.assertEqual(((self.dir / "session.key").read_bytes(), got["restored"]), (b"B" * 32, ["database"]))
+        self.assertFalse((Path(got["snapshot"]) / "auth.json").exists())
+
+        broken = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(package)) as old, zipfile.ZipFile(broken, "w") as new:
+            for name in old.namelist():
+                new.writestr(name, b"{}" if name == "access/auth.json" else old.read(name))
+        with self.assertRaisesRegex(ValueError, "登录信息读不懂"):
+            backup.restore(broken.getvalue())
+        self.assertEqual((self.dir / "session.key").read_bytes(), b"B" * 32)
+
+    def test_full_export_leaves_login_out_when_login_is_off(self):
+        self.server("old server password", b"A")
+        with mock.patch.dict(os.environ, {"AUTH_DISABLED": "1"}):
+            package = backup.build_full_export()
+        with zipfile.ZipFile(io.BytesIO(package)) as zf:
+            self.assertEqual([n for n in zf.namelist() if n.startswith("access/")], [])
+        self.assertEqual(backup.restore(package, dry_run=True)["available"], ["settings", "database"])
 
     def test_only_what_was_asked_for_and_a_copy_first(self):
         got = backup.restore(self.old("backup-2026-06.zip")[0], targets=["database"])

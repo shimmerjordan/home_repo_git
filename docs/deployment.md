@@ -77,6 +77,11 @@ curl -s -b /tmp/c http://127.0.0.1:8080/api/diag
 
 - 用 Cloudflare Tunnel 的话,ingress 直接指到 `http://127.0.0.1:8080`。接口响应已带 `Cache-Control: no-store`,不要给这个域名加 “Cache Everything” 规则
 
+### 换服务器
+
+设置 → 备份 → 「换服务器」:旧机器**导出全部数据**,新机器**导入全部数据**,库存、设置、口令、
+根证书一起搬,步骤见[备份文档](backup.md#换服务器整机导出与导入)。直接整个拷 `data/` 目录也行(先停容器)。
+
 ### B. 从源码编译
 
 ```bash

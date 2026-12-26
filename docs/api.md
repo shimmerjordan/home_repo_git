@@ -160,6 +160,7 @@ Telegram 和飞书走出站长连接,无 HTTP 端点。
 | DELETE | `/api/backup/{name}` | 删除某个备份点 |
 | POST | `/api/backup/restore` | 从 WebDAV 上已有的备份点恢复 |
 | POST | `/api/backup/restore-upload` | 从用户上传的备份包恢复 (无需 WebDAV)。两个恢复接口都能带 `dry_run`(只看里面有什么)和 `targets`(恢复哪几样) |
+| GET | `/api/backup/export-all` | 整机导出 zip (换服务器用,含登录口令和本地根证书);用 `restore-upload` 导入 |
 
 详见 [`docs/backup.md`](backup.md)。
 
