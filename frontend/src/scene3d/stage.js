@@ -72,7 +72,8 @@ export function createStage({ scene, materials, labels }) {
   }
 
   // ---------- 搭场景 ----------
-  function setData({ locations = [], items = [], activeHomeId = null }) {
+  // 数据变了就照着重搭一遍。一件一件地做: 头一回要造的多, viewer.js 会边搭边让页面喘口气。没跑完之前别的都不能碰
+  function* build({ locations = [], items = [], activeHomeId = null }) {
     for (const r of recs.values()) opened.set(r.id, r.open)
     clear()
     labels.reset()
@@ -129,12 +130,12 @@ export function createStage({ scene, materials, labels }) {
       for (const it of rec.items) itemHome.set(it.id, rec)
       return rec
     }
-    for (const id of shown) make(id)
+    for (const id of shown) { make(id); yield }
 
     const roomRecs = [...recs.values()].filter((r) => r.isRoom)
-    roomRecs.forEach((r, order) => buildShell(r, order, roomRecs))
-    for (const r of recs.values()) if (!r.isRoom) { dress(r); fill(r) }
-    for (const r of roomRecs) fill(r)
+    for (const [order, r] of roomRecs.entries()) { buildShell(r, order, roomRecs); yield }
+    for (const r of recs.values()) if (!r.isRoom) { dress(r); fill(r); yield }
+    for (const r of roomRecs) { fill(r); yield }
 
     for (const [key, m] of models) {
       if (!m.used) { disposeModel(m.model); models.delete(key) } else m.used = false
@@ -669,7 +670,7 @@ export function createStage({ scene, materials, labels }) {
   }
 
   return {
-    root, recs, setData, step, pieceOf, put, pulled, topOf, landing, landed, floorAt, updateWalls, wallUp, setGhosts, blockers, pick, boundsOf, itemBounds, frontOf, bounds, silhouette, remark,
+    root, recs, build, step, pieceOf, put, pulled, topOf, landing, landed, floorAt, updateWalls, wallUp, setGhosts, blockers, pick, boundsOf, itemBounds, frontOf, bounds, silhouette, remark,
     get walls() { return walls },
     homeOfItem: (id) => itemHome.get(id) || null,
     infoOf: (id) => world.get(id) || null,

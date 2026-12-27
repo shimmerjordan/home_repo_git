@@ -1,5 +1,5 @@
-// 3D 视图: 渲染器、镜头、点选。不依赖 Vue —— Scene3D.vue 只负责把 props 送进来、把事件送出去。
-// 摆家具的手势和把手在 arrange.js。
+// 3D 视图: 镜头、点选、标签。不依赖 Vue —— Scene3D.vue 只负责把 props 送进来、把事件送出去。
+// 摆家具的手势和把手在 arrange.js; 画面怎么画出来归 pipeline.js (完整画质, 用显卡) 或 lite.js (省电画质, 不用显卡)。
 //
 // 按需渲染: 镜头停下、门开到位、光线累积完就彻底停帧, 一帧都不多画。所有改动都要经过 wake()。
 import * as THREE from 'three'
@@ -9,7 +9,6 @@ import { catalogFor, pointInPolygon } from '../composables/sceneLayout.js'
 import { createArranger } from './arrange.js'
 import { createLabels } from './labels.js'
 import { createLitePipeline } from './lite.js'
-import { createMaterials } from './materials.js'
 import { createPipeline } from './pipeline.js'
 import { createStage } from './stage.js'
 import './viewer.css'
@@ -20,39 +19,36 @@ const SETTLE_MS = 140            // 镜头停多久才开始累积
 const GLIDE = 0.12               // 松手后的惯性, 越小滑得越远
 const PULSE_MS = 3000
 const COMPILE_MS = 10000         // 等着色器编译最多这么久。到点还没说编好就直接画, 总比一直等着强
+const SLICE_MS = 20              // 头一回搭屋子, 每做这么久就让页面喘口气
 const SMALL = 64                 // 在画面里不到这么多像素的, 选中以后没法摆
 
 const smooth = (t) => t * t * t * (t * (6 * t - 15) + 10)
 const wrapAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a))
 
-// lite: 省电画质, 见 lite.js。中途不能换, 要换就重建一个。
+// lite: 省电画质。中途不能换, 要换就重建一个。
 // corner: 右上角有按钮压着的那一块 [宽, 高], 名字标签会让开。
 // onReady(): 第一帧画出来了。onSettled(): 头一次画完停下来了。
-// onLost(): 画布被系统收走了, 这一个已经废了, 只能 dispose 掉重建。
+// onLost(why): 画布被系统收走了 (省电画质: 算图的线程没了), 这一个已经废了, 只能 dispose 掉重建。
 // onSelect(id | null): 摆家具时选中了哪件。onArrange(changes, step) → Promise: 摆完要存的, 返回 false 就照原样重画。
 // onDrag(真的拖起来了?)、onCancel(id): 见 arrange.js。
 export function createViewer(host, { lite = false, onPick, onHover, onSelect, onArrange, onDrag, onCancel, onDoubleClick, onReady, onSettled, onLost, corner } = {}) {
   const canvas = document.createElement('canvas')
   canvas.className = 'scene-canvas'
-  // 赶在 three 自己的处理之前拦下: 它会让浏览器把上下文原样还回来, 显存不够的时候就成了还一次、垮一次
-  const lost = (e) => { e.stopImmediatePropagation(); stop(); onLost?.() }
-  canvas.addEventListener('webglcontextlost', lost)
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: lite, powerPreference: lite ? 'low-power' : 'high-performance' })
-  renderer.toneMapping = THREE.NeutralToneMapping
   const tagLayer = document.createElement('div')
   tagLayer.className = 'scene-tags'
-  host.append(canvas, tagLayer)
 
   const scene = new THREE.Scene()
   const camera = new THREE.PerspectiveCamera(32, 1, 0.05, 200)
-  const materials = createMaterials({
-    lite,
-    anisotropy: Math.min(lite ? 4 : 8, renderer.capabilities.getMaxAnisotropy()),
-    onLoad() { dirty = true; wake() },
+  const pipeline = (lite ? createLitePipeline : createPipeline)({
+    canvas, scene, camera,
+    onLost(why) { stop(); onLost?.(why) },
+    onChange() { dirty = true; wake() },
+    onShown() { placeTags(); arranger.place() },
   })
+  host.append(canvas, tagLayer)
+  const { materials, seen } = pipeline
   const labels = createLabels({ lite })
   materials.setPrintTexture(labels.texture)
-  const pipeline = (lite ? createLitePipeline : createPipeline)({ renderer, scene, camera, materials })
   const touch = isTouch()                    // 平板和手机: 分辨率低一档, 光线少累积几遍
   if (touch) pipeline.samples = 48
   const stage = createStage({ scene, materials, labels })
@@ -89,8 +85,7 @@ export function createViewer(host, { lite = false, onPick, onHover, onSelect, on
     const left = compiling = pipeline.compile(), until = performance.now() + COMPILE_MS
     const check = () => {
       if (disposed || left !== compiling) return
-      for (const m of left) if (renderer.properties.get(m).currentProgram?.isReady() !== false) left.delete(m)
-      if (left.size && performance.now() < until) return setTimeout(check, 30)
+      if (left() && performance.now() < until) return setTimeout(check, 30)
       ready = true
       wake()
     }
@@ -101,7 +96,7 @@ export function createViewer(host, { lite = false, onPick, onHover, onSelect, on
   function exposure() {
     const k = THREE.MathUtils.clamp((7.5 - camera.position.distanceTo(controls.target)) / 4, 0, 1)
     const level = THREE.MathUtils.clamp(1 - view().el / (50 * RAD), 0, 1)
-    renderer.toneMappingExposure = 1 + k * k * (3 - 2 * k) * (0.18 + 0.5 * level)
+    pipeline.exposure = 1 + k * k * (3 - 2 * k) * (0.18 + 0.5 * level)
   }
 
   function frame(now) {
@@ -141,7 +136,7 @@ export function createViewer(host, { lite = false, onPick, onHover, onSelect, on
       busy = moved || alive || dirty || ghostsStale || tweens.size > 0 || !pipeline.done || now < pulseUntil
     } finally { inLoop = false }
     if (busy) wake(); else last = 0
-    if (!drawn) { drawn = true; onReady?.() }
+    if (!drawn && pipeline.shown) { drawn = true; onReady?.() }
     if (!busy && !settled) { settled = true; onSettled?.() }
   }
   const pulse = (now) => {
@@ -469,7 +464,7 @@ export function createViewer(host, { lite = false, onPick, onHover, onSelect, on
   // 俯视时顶面的远端在画面上更高, 标签要让到它上面去, 不然正好盖住东西
   function edge(b, h) {
     let y = Infinity
-    for (const x of [b.min.x, b.max.x]) for (const z of [b.min.z, b.max.z]) { P.set(x, b.max.y, z).project(camera); if (P.z < 1) y = Math.min(y, (1 - P.y) / 2 * h) }
+    for (const x of [b.min.x, b.max.x]) for (const z of [b.min.z, b.max.z]) { P.set(x, b.max.y, z).project(seen); if (P.z < 1) y = Math.min(y, (1 - P.y) / 2 * h) }
     return y
   }
   let taken = [0, 0]                   // 右上角按钮占的地方
@@ -477,7 +472,7 @@ export function createViewer(host, { lite = false, onPick, onHover, onSelect, on
     const w = canvas.clientWidth - cover.right, W = canvas.clientWidth, h = canvas.clientHeight, close = homeView && near()
     const shown = []
     for (const t of tags) {
-      P.copy(t.at).project(camera)
+      P.copy(t.at).project(seen)
       const on = P.z < 1 && Math.abs(P.x) < 1.05 && Math.abs(P.y) < 1.05 && t.when(close)
       t.el.classList.toggle('on', on)
       if (!on) continue
@@ -509,7 +504,7 @@ export function createViewer(host, { lite = false, onPick, onHover, onSelect, on
     ray.setFromCamera(mouse, camera)
     return ray.ray
   }
-  const pickAt = (x, y) => { cast(x, y); return stage.pick(ray) }
+  const pickAt = (x, y) => { cast(x, y); return data && stage.pick(ray) }          // 屋子还没搭好, 什么都点不中
   // 抬起时才算点中, 而且手指几乎没动过 —— 触屏上转视角不会误选。
   const onDown = (e) => { down = e.isPrimary ? { x: e.clientX, y: e.clientY, t: e.timeStamp } : null }
   const onUp = (e) => {
@@ -540,7 +535,7 @@ export function createViewer(host, { lite = false, onPick, onHover, onSelect, on
   let selected = null, data = null, waiting = null         // waiting: 拖着的时候来的新数据, 等松手再换
   const redraw = () => { dirty = true; wake() }
   const arranger = createArranger({
-    host, canvas, camera, controls, stage, pickAt, cast, redraw,
+    host, canvas, camera, seen, controls, stage, pickAt, cast, redraw,
     halt: () => flight?.stop(),
     restore: () => { if (waiting || data) setData(waiting || data) },
     idle: () => { if (waiting) setData(waiting) },
@@ -550,19 +545,18 @@ export function createViewer(host, { lite = false, onPick, onHover, onSelect, on
   })
 
   // ---------- 尺寸 ----------
+  let size = ''
   function resize() {
     const w = host.clientWidth, h = host.clientHeight
     if (!w || !h) return
     taken = corner?.() || taken
-    const dpr = Math.min(window.devicePixelRatio || 1, lite || touch ? 1.5 : 2)
-    const pw = Math.floor(w * dpr), ph = Math.floor(h * dpr)         // 取整要和 three 建画布时一样, 不然永远差一个像素, 每量一次就当成变了大小
-    if (canvas.width === pw && canvas.height === ph) return
+    const dpr = Math.min(window.devicePixelRatio || 1, touch ? 1.5 : 2), now = `${w}×${h}×${dpr}`
+    if (now === size) return
+    size = now
     const refit = homeView && Math.abs(view().dist - homeView.dist) < 1e-3
-    renderer.setPixelRatio(dpr)
-    renderer.setSize(w, h, false)
     camera.aspect = w / h
     camera.updateProjectionMatrix()
-    pipeline.setSize(pw, ph, dpr)
+    pipeline.setSize(w, h, dpr)
     if (refit) fitAll(false)                 // 还停在全景视角: 画面变宽变窄, 重新取景
     dirty = true
     wake()
@@ -578,8 +572,24 @@ export function createViewer(host, { lite = false, onPick, onHover, onSelect, on
   let shownHome, populated = false
   function setData(next) {
     if (arranger.dragging) { waiting = next; return }
+    for (const _ of stage.build(next)) { /* 一口气做完 */ }
+    built(next)
+  }
+  // 头一回要造的东西多, 一口气做完的话旧平板会整页一两秒点不动, 所以分成小块。搭好之前别的方法都先别调;
+  // 中途被 dispose 了就返回 false
+  async function load(next) {
+    let until = performance.now() + SLICE_MS
+    for (const _ of stage.build(next)) {
+      if (performance.now() < until) continue
+      await new Promise((r) => { setTimeout(r) })
+      if (disposed) return false
+      until = performance.now() + SLICE_MS
+    }
+    built(next)
+    return true
+  }
+  function built(next) {
     data = next; waiting = null
-    stage.setData(data)
     const sphere = stage.bounds().getBoundingSphere(new THREE.Sphere())
     if (!(sphere.radius > 0)) sphere.set(new THREE.Vector3(), 4)
     sphere.radius += 0.5
@@ -596,7 +606,7 @@ export function createViewer(host, { lite = false, onPick, onHover, onSelect, on
   }
 
   return {
-    setData,
+    setData, load,
     setOpenRooms(ids) { stage.setOpenRooms(ids); dirty = true; wake() },
     select(id) {
       selected = id ?? null
@@ -617,7 +627,7 @@ export function createViewer(host, { lite = false, onPick, onHover, onSelect, on
       return h && Math.abs(v.dist - h.dist) + Math.abs(wrapAngle(v.az - h.az)) + Math.abs(v.el - h.el) + v.target.distanceTo(h.target) < 0.01 ? null : v
     },
     get settled() { return drawn && !raf && !tweens.size && pipeline.done },
-    stage, pipeline, renderer, camera, controls,
+    stage, pipeline, canvas, camera, controls,
     dispose() {
       stop()
       disposed = true
@@ -625,11 +635,8 @@ export function createViewer(host, { lite = false, onPick, onHover, onSelect, on
       for (const t of [...tweens]) t.stop()
       sizes.disconnect(); sight.disconnect()
       document.removeEventListener('visibilitychange', onVisibility)
-      canvas.removeEventListener('webglcontextlost', lost)
       arranger.dispose(); controls.dispose()
-      stage.dispose(); pipeline.dispose(); materials.dispose(); labels.dispose()
-      renderer.dispose()
-      if (!renderer.getContext().isContextLost()) renderer.forceContextLoss()
+      stage.dispose(); labels.dispose(); pipeline.dispose()
       canvas.remove(); tagLayer.remove()
     },
   }

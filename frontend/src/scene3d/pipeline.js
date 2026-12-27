@@ -7,24 +7,13 @@
 //
 // 镜头在动时用一次成像的近似版 (太阳硬影子 + 正上方补光 + 半球光), 停下约 150ms 后淡入累积结果。
 //
-// 这一套要一两百兆显存, 旧平板吃不消。省电画质走另一条短得多的路, 见 lite.js。
+// 这一套要一两百兆显存, 旧平板吃不消。省电画质换一条完全不用显卡的路, 见 lite.js。
 import * as THREE from 'three'
 import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js'
+import { BACKDROP, LIGHT } from './light.js'
+import { createMaterials } from './materials.js'
 
 const PI = Math.PI
-export const BACKDROP = '#e6e2da'
-
-// 光照预算 (单位 π: 水平面照度为 1π 时, 画面亮度正好等于材质自己的反照率)。
-export const LIGHT = {
-  sunDir: new THREE.Vector3(-0.45, 0.78, 0.6).normalize(),   // 从左前上方来: 正面亮、右侧面落在阴影里, 体积感最好
-  sunColor: '#fff0e0', sun: 0.52,
-  skyColor: '#eef3ff', sky: 0.42,
-  fill: 0.2,                                                 // 光在屋里来回弹的那部分, 只按遮蔽压暗
-  liveTop: 0.16, liveFill: 0.4,                              // 直接画面: 用这两样顶替天光
-  sunSize: 0.045,                                            // 太阳角半径 (弧度)。比真太阳大, 影子边缘更柔
-  low: 1.7,                                                  // 天光偏向低处的程度: 1 = 均匀的天空, 越大竖直面越亮 (像四周有窗)
-}
-
 // 低差异序列: 前 n 个点总是铺得均匀, 随时停下来都不会偏向一边。
 const R4 = [0.8566748838545029, 0.733891856627126, 0.6287067210378087, 0.5385972572236101]
 const seq = (i, k) => (0.5 + (i + 1) * R4[k]) % 1
@@ -52,10 +41,10 @@ function studio() {
   return { scene: s, dispose() { box.dispose(); quad.dispose(); s.traverse((o) => [].concat(o.material || []).forEach((m) => m.dispose())) } }
 }
 
-export const VERT = 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }'
+const VERT = 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }'
 
 // 要描边的东西单独画进一张小图: 图层 1 = 高亮 (红), 图层 2 = 选中 (绿), 边缘由最后那一步去找。
-export function createMarker({ renderer, scene, camera }) {
+function createMarker({ renderer, scene, camera }) {
   const flat = [
     new THREE.MeshBasicMaterial({ color: 0xff0000, side: THREE.DoubleSide, depthTest: false }),
     new THREE.MeshBasicMaterial({ color: 0x00ff00, side: THREE.DoubleSide, depthTest: false, blending: THREE.AdditiveBlending }),
@@ -83,7 +72,14 @@ export function createMarker({ renderer, scene, camera }) {
   }
 }
 
-export function createPipeline({ renderer, scene, camera, materials }) {
+// 对外和 lite.js 一样, viewer.js 二选一。onLost(why): 画布被系统收走了, 这一套已经废了; onChange(): 贴图到了, 该重画。
+export function createPipeline({ canvas, scene, camera, onLost, onChange }) {
+  // 赶在 three 自己的处理之前拦下: 它会让浏览器把上下文原样还回来, 显存不够的时候就成了还一次、垮一次
+  const lost = (e) => { e.stopImmediatePropagation(); onLost('画布被系统收走了') }
+  canvas.addEventListener('webglcontextlost', lost)
+  const renderer = new THREE.WebGLRenderer({ canvas, powerPreference: 'high-performance' })
+  renderer.toneMapping = THREE.NeutralToneMapping
+  const materials = createMaterials({ anisotropy: Math.min(8, renderer.capabilities.getMaxAnisotropy()), onLoad: onChange })
   const half = renderer.extensions.has('EXT_color_buffer_half_float') || renderer.extensions.has('EXT_color_buffer_float')
   const type = half ? THREE.HalfFloatType : THREE.UnsignedByteType
   const live = new THREE.WebGLRenderTarget(1, 1, { type, samples: 4 })
@@ -207,12 +203,17 @@ export function createPipeline({ renderer, scene, camera, materials }) {
   const marker = createMarker({ renderer, scene, camera })
 
   const api = {
+    materials,
+    seen: camera,                          // 画布上现在这幅是从哪儿看的: 画完马上就贴出来, 就是眼下的镜头
+    shown: true,
     samples: 64,
-    supported: half,
-    get count() { return count },
+    set exposure(v) { renderer.toneMappingExposure = v },
     get done() { return !half || count >= api.samples },
 
-    setSize(w, h, dpr) {
+    setSize(width, height, dpr) {
+      renderer.setPixelRatio(dpr)
+      renderer.setSize(width, height, false)
+      const w = canvas.width, h = canvas.height
       for (const t of [live, frame, sum, mask]) t.setSize(w, h)
       out.uniforms.px.value.set(1.6 * dpr / w, 1.6 * dpr / h)
       count = 0
@@ -266,17 +267,24 @@ export function createPipeline({ renderer, scene, camera, materials }) {
       quad.render(renderer)
     },
 
-    // 交给显卡去编译这个场景要用的着色器, 不等它编完。返回还在编的材质
+    // 交给显卡去编译这个场景要用的着色器, 不等它编完。返回一个函数: 还剩几种没编好
     compile() {
       renderer.setRenderTarget(live)
-      const list = renderer.compile(scene, camera)
+      const left = renderer.compile(scene, camera)
       renderer.setRenderTarget(null)
-      return list
+      return () => {
+        for (const m of left) if (renderer.properties.get(m).currentProgram?.isReady() !== false) left.delete(m)
+        return left.size
+      }
     },
     dispose() {
       for (const t of [live, frame, sum, mask, env]) t.dispose()
       add.dispose(); out.dispose(); quad.dispose(); marker.dispose()
       sun.dispose(); sky.dispose(); fill.dispose()
+      materials.dispose()
+      canvas.removeEventListener('webglcontextlost', lost)
+      renderer.dispose()
+      if (!renderer.getContext().isContextLost()) renderer.forceContextLoss()
     },
   }
   return api

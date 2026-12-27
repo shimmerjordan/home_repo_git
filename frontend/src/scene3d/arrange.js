@@ -24,7 +24,7 @@ const icon = (name) => `<svg viewBox="0 0 24 24" width="18" height="18" fill="no
 // cast(x, y) → 从镜头穿过屏幕上这一点的射线。onChange(changes) → Promise: 存好并且换上新数据以后才算完
 // restore() = 没存上, 照原来的数据重画。idle() = 放下了, 什么都没改。
 // onDrag(true | false) = 真的拖动起来了、放下了。onCancel(id) = 从目录里拖进来的那件不要了
-export function createArranger({ host, canvas, camera, controls, stage, pickAt, cast, redraw, halt, restore, idle, onSelect, onChange, onDrag, onCancel }) {
+export function createArranger({ host, canvas, camera, seen, controls, stage, pickAt, cast, redraw, halt, restore, idle, onSelect, onChange, onDrag, onCancel }) {
   const layer = document.createElement('div')
   layer.className = 'arr'
   layer.innerHTML = `<svg class="arr-lines" aria-hidden="true">${['drop', 'foot', 'halo', 'ring', 'gap', 'guide'].map((k) => `<path class="arr-${k}" />`).join('')}</svg>`
@@ -539,7 +539,7 @@ export function createArranger({ host, canvas, camera, controls, stage, pickAt, 
   const V = new THREE.Vector3()
   let W = 0, H = 0
   function toScreen(x, y, z) {
-    V.set(x, y, z).project(camera)
+    V.set(x, y, z).project(seen)            // 照画面上现在这幅的镜头摆, 见 lite.js 的 seen
     return V.z < 1 && V.z > -1 ? [(V.x + 1) / 2 * canvas.clientWidth, (1 - V.y) / 2 * canvas.clientHeight] : null
   }
   const draw = (pts, shut) => (pts.some((p) => !p) ? '' : `M${pts.map((p) => `${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join('L')}${shut ? 'Z' : ''}`)

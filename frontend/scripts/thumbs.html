@@ -36,7 +36,7 @@ for (const { key, name, kind, geometry: g } of CATALOG.flatMap((c) => c.items)) 
   viewer.pipeline.composite(0)
   const out = Object.assign(document.createElement('canvas'), { width: W, height: H }), c = out.getContext('2d')
   c.imageSmoothingQuality = 'high'
-  c.drawImage(viewer.renderer.domElement, 0, 0, W, H)
+  c.drawImage(viewer.canvas, 0, 0, W, H)
   await fetch(`/thumb?key=${key}`, { method: 'POST', body: await new Promise((r) => out.toBlob(r, 'image/webp', 0.82)) })
 }
 await fetch('/thumb?done', { method: 'POST' })

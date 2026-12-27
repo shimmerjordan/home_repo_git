@@ -1,124 +1,159 @@
-// 省电画质: 直接画到画布上, 一遍成像。
+// 省电画质: 一点都不用显卡 (WebGL), 另开一个线程用 CPU 把画面算出来, 页面这边只管把算好的图贴上去。
 //
-// pipeline.js 那一套要一两百兆显存, 停下来还要接着画几十遍。2 GB 内存的旧平板 (iPad 第 6 代) 扛不住: 先是
-// 整页没反应, 然后画布被系统收走, 剩一块白的。这里只留最划算的几样 ——
-//   影子: 只有太阳一盏灯投影, 一张小图, 场景变了才重画, 转镜头不用
-//   天光: 一盏半球光, 柜子里、桌子底下靠顶点色里的遮蔽变暗
-//   抗锯齿: 画布自带的
-//   描边: 真有东西要标出来时才建那张小图
+// 旧 iPad (第 6 代, 2 GB 内存, 停在 iPadOS 17) 一碰 WebGL 就整页没反应, 显存省到四分之一也一样: 网页和显卡之间
+// 的每一问都要等对面答完, 对面卡住, 页面就跟着卡住, 自己连停下来的机会都没有。算图的线程就不会: 它再慢, 按钮
+// 照样点得动; 真不回话了, 关掉它就是。
+//
+// 场景、镜头、点选、标签都和完整画质共用, 这里只把三样换掉: 材质 (只剩名字)、送什么给线程、怎么贴图。
+// 图算好要几十毫秒, 贴出来的总是片刻之前的样子: seen 就是那一刻的镜头, 标签照它来摆才不会跟画面错开。
 import * as THREE from 'three'
-import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js'
-import { BACKDROP, LIGHT, VERT, createMarker } from './pipeline.js'
+import { BACKDROP, LIGHT } from './light.js'
+import { smallTextures } from './materials.js'
+import { MATERIALS } from './raster.js'
 
-const SHADOW = 1024
-const SHADE_MS = 100             // 门在开、东西在拖的时候, 影子最多这么久重画一次
-const STEPS = 5                  // 高亮一闪分几档: 每换一档才重画, 不必每帧都画
+const PATIENCE = 20              // 等了这么多秒一张都没交回来, 就当线程已经不在了
+const PIXELS = 560000            // 一遍最多算这么多像素。停下来以后四遍拼一张大的; 普通屏幕不用拼, 一遍可以多算些
 
-// 清屏的底色不经过着色器: 自己照 three 的 Neutral 曲线算一遍, 才跟淡进底色的地面接得上。
-export function toned(color, exposure) {
-  color.multiplyScalar(exposure)
-  const low = Math.min(color.r, color.g, color.b), off = low < 0.08 ? low - 6.25 * low * low : 0.04
-  color.setRGB(color.r - off, color.g - off, color.b - off)
-  const peak = Math.max(color.r, color.g, color.b), start = 0.76, d = 1 - start
-  if (peak < start) return color
-  const to = 1 - d * d / (peak + d - start), k = 1 - 1 / (0.15 * (peak - to) + 1), mix = (v) => v * to / peak * (1 - k) + to * k
-  return color.setRGB(mix(color.r), mix(color.g), mix(color.b))
-}
+const tint = (css, k) => new THREE.Color(css).multiplyScalar(k).toArray()
+const plus = (a, b) => a.map((v, i) => v + b[i])
+// 光照和完整画质用同一份预算。天光在镜头动着的时候来不及一个个方向去查, 按朝向估一个平均:
+// 朝上的面照得到大半, 竖着的一半多, 朝下的只剩一点。
+export const lighting = () => ({
+  dir: LIGHT.sunDir.toArray(), size: LIGHT.sunSize, low: LIGHT.low, cone: 0.25, back: tint(BACKDROP, 1),
+  sun: tint(LIGHT.sunColor, LIGHT.sun / LIGHT.sunDir.y), sky: tint(LIGHT.skyColor, LIGHT.sky * (1 + LIGHT.low)),
+  fillUp: tint('#f4f3f0', LIGHT.fill), fillDown: tint('#d3c2ab', LIGHT.fill),
+  up: plus(tint(LIGHT.skyColor, LIGHT.sky * 0.8), tint('#f4f3f0', LIGHT.fill)), down: plus(tint(LIGHT.skyColor, LIGHT.sky * 0.35), tint('#d3c2ab', LIGHT.fill)),
+})
 
-export function createLitePipeline({ renderer, scene, camera, materials }) {
-  renderer.shadowMap.enabled = true
-  renderer.shadowMap.type = THREE.PCFShadowMap
-  renderer.shadowMap.autoUpdate = false
-  materials.groundUniforms.uBack.value.set(BACKDROP)
+export function createLitePipeline({ canvas, scene, camera, onLost, onChange, onShown }) {
+  const g = canvas.getContext('2d', { alpha: false })
+  const worker = new Worker(new URL('./lite.worker.js', import.meta.url), { type: 'module' })
+  const send = (m, move) => worker.postMessage(m, move || [])
+  send({ light: lighting() })
 
-  const sun = new THREE.DirectionalLight(LIGHT.sunColor, LIGHT.sun * Math.PI / LIGHT.sunDir.y)
-  sun.castShadow = true
-  sun.shadow.mapSize.set(SHADOW, SHADOW)
-  sun.shadow.bias = -0.0004
-  const sky = new THREE.HemisphereLight('#f3f5f8', '#d3c2ab', (LIGHT.sky + LIGHT.fill) * Math.PI)    // 朝下的面映着暖色的地板
-  for (const l of [sun, sky]) l.layers.enableAll()               // 描边那一趟只画图层 1/2, 灯也得在, 否则材质会以为灯数变了
-  scene.add(sun, sun.target, sky)
+  const plain = Object.entries(MATERIALS).map(([name, { both, alpha }]) => [name, Object.assign(new THREE.MeshBasicMaterial({ side: both || alpha ? THREE.DoubleSide : THREE.FrontSide }), { name })])
+  const materials = {
+    ...Object.fromEntries(plain),
+    groundUniforms: { uFade: { value: new THREE.Vector3() }, uBack: { value: new THREE.Color() } },
+    setPrintTexture(t) { letters = t },
+  }
 
-  let mask = null, size = [1, 1]
-  const out = new THREE.ShaderMaterial({
-    uniforms: { mask: { value: null }, pulse: { value: 0 }, px: { value: new THREE.Vector2() } },
-    vertexShader: VERT,
-    fragmentShader: /* glsl */`
-      uniform sampler2D mask;
-      uniform float pulse;
-      uniform vec2 px;
-      varying vec2 vUv;
-      void main() {
-        vec2 here = texture2D(mask, vUv).rg, edge = vec2(0.0);
-        for (int i = 0; i < 8; i++) {
-          float a = float(i) * 0.7853982;
-          edge = max(edge, texture2D(mask, vUv + vec2(cos(a), sin(a)) * px).rg);
-        }
-        edge *= 1.0 - here;
-        float hot = max(edge.r, here.r * pulse * 0.35);
-        gl_FragColor = vec4(mix(vec3(0.31, 0.36, 0.86), vec3(1.0, 0.62, 0.05), step(0.01, hot)), max(hot, edge.g));
-      }`,
-    transparent: true, depthTest: false, depthWrite: false, toneMapped: false,
-  })
-  const quad = new FullScreenQuad(out), marker = createMarker({ renderer, scene, camera }), back = new THREE.Color()
+  // ---------- 送过去 ----------
+  // 每次交活都照着场景点一遍, 和上次一样就不送了: 不用到处记"哪里变过"。
+  const known = new Map(), gone = [], list = [], marks = []
+  let serial = 0, at = new Float32Array(0), bounds = null, regrow = false, letters = null, lettersAt = -1
+  function shapeOf(geo, shapes) {
+    let id = known.get(geo)
+    if (id) return id
+    known.set(geo, id = ++serial)
+    const a = geo.attributes
+    shapes.push({ id, pos: a.position.array, nor: a.normal.array, uv: a.uv.array, col: a.color.array, idx: geo.index.array })
+    geo.addEventListener('dispose', function forget() { geo.removeEventListener('dispose', forget); known.delete(geo); gone.push(id) })
+    return id
+  }
+  function gather() {
+    const shapes = []
+    let n = 0, moved = regrow, marked = false
+    regrow = false
+    scene.updateMatrixWorld()
+    scene.traverseVisible((o) => {
+      if (!o.isMesh) return
+      const id = shapeOf(o.geometry, shapes), mat = o.material.name, cast = o.castShadow, mark = o.layers.mask >> 1 & 3, was = list[n], e = o.matrixWorld.elements
+      if (!was || was[0] !== id || was[1] !== mat || was[2] !== cast) { list[n] = [id, mat, cast]; moved = true }
+      if (marks[n] !== mark) { marks[n] = mark; marked = true }
+      if (at.length < (n + 1) * 16) { const old = at; at = new Float32Array((n + 1) * 32); at.set(old) }
+      for (let k = 0, i = n * 16; k < 16; k++, i++) { const v = Math.fround(e[k]); if (at[i] !== v) { at[i] = v; moved = true } }
+      n++
+    })
+    if (list.length > n) { list.length = marks.length = n; moved = true }
+    const out = { shapes, gone: gone.splice(0) }
+    if (moved) out.stock = { list, at: at.slice(0, n * 16), sphere: bounds }
+    if (moved || marked) out.marks = marks
+    if (letters && letters.version !== lettersAt) {
+      const c = letters.image
+      lettersAt = letters.version
+      out.textures = [{ name: 'print', width: c.width, height: c.height, data: c.getContext('2d').getImageData(0, 0, c.width, c.height).data }]
+    }
+    return out
+  }
 
-  let stale = true, shadedAt = -Infinity    // 影子跟不上场景了; 上次重画影子是什么时候
-  let shade = false, fresh = true           // 这一笔要不要连影子一起画; 有没有新东西要画
-  let marks = false, glow = 0
-  function reshade() { stale = false; shade = fresh = true; shadedAt = performance.now() }
+  let closed = false
+  for (const [name, url] of Object.entries(smallTextures)) {
+    const img = new Image()
+    img.onload = () => {
+      if (closed) return
+      const c = document.createElement('canvas'), k = (c.width = img.naturalWidth, c.height = img.naturalHeight, c.getContext('2d', { willReadFrequently: true }))
+      k.drawImage(img, 0, 0)
+      const { data } = k.getImageData(0, 0, c.width, c.height)
+      send({ textures: [{ name, width: c.width, height: c.height, data }] }, [data.buffer])
+      onChange()
+    }
+    img.src = url
+  }
 
-  return {
-    get done() { return !stale },
+  // ---------- 交活、收图 ----------
+  const seen = new THREE.PerspectiveCamera(), vp = new THREE.Matrix4()
+  let size = null, exposure = 1
+  let fresh = true, remark = false, still = false      // 有没有新东西要画; 是不是只换了描边; 停下来了没有
+  let job = null, waiting = false, finished = false, silent = 0
 
-    setSize(w, h, dpr) {
-      size = [w, h]
-      mask?.setSize(w, h)
-      out.uniforms.px.value.set(1.6 * dpr / w, 1.6 * dpr / h)
-      fresh = true
+  function hire(parcel) {
+    const { w, h, tall } = size, full = Math.min(window.devicePixelRatio || 1, 2), grid = full > 1.2 ? 2 : 1
+    const k = Math.min(full / grid, Math.sqrt((still && grid < 2 ? 2 : 1) * PIXELS / (w * h)))
+    vp.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+    job = { id: (job?.id || 0) + 1, still, w: Math.max(1, Math.round(w * k)), h: Math.max(1, Math.round(h * k)), tall, grid, gain: exposure, view: { vp: vp.elements, eye: camera.position.toArray(), pixel: 2 * Math.tan(camera.fov * Math.PI / 360) } }
+    send({ ...parcel, job })
+    job.camera = camera.matrixWorldInverse.clone(); job.lens = camera.projectionMatrix.clone()
+    waiting = !still; finished = fresh = remark = false
+    silent = 0
+  }
+  worker.onmessage = ({ data: { id, px, w, h, last } }) => {
+    silent = 0
+    if (id === job.id) {
+      waiting = false; finished = last
+      if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
+      g.putImageData(new ImageData(new Uint8ClampedArray(px), w, h), 0, 0)
+      seen.matrixWorldInverse.copy(job.camera); seen.projectionMatrix.copy(job.lens)
+      api.shown = true
+      onShown()
+    }
+    send({ back: px }, [px])
+  }
+  function quit(why) { if (closed) return; api.dispose(); onLost(why) }
+  worker.onerror = (e) => { e.preventDefault(); quit(`算图的线程出错了: ${e.message || '没起来'}`) }
+  // 一秒一秒地数, 不看钟: 锁屏、切到后台时两边都会被冻住, 那段时间不算它没回话
+  const watch = setInterval(() => {
+    silent = document.hidden || finished || !(waiting || still) ? 0 : silent + 1
+    if (silent > PATIENCE) quit(`算图的线程 ${PATIENCE} 秒没回话`)
+  }, 1000)
+
+  const api = {
+    materials, seen, shown: false,
+    set exposure(v) { exposure = v },
+    get done() { return finished && still && !fresh },
+    compile: () => () => 0,
+
+    setSize(w, h) { size = { w, h, tall: h }; fresh = true },
+    setBounds({ center, radius }) { bounds = { center: center.toArray(), radius }; regrow = fresh = true },
+    touch() { fresh = true },
+    direct() { still = false; fresh = true },
+    accumulate() { if (!still) still = fresh = true },
+    drawMarks() { remark = true },
+    // 手里那份动着的还没画完就先等等, 下一帧再交最新的; 停下来慢慢攒的那种随时可以打断
+    composite(pulse, again) {
+      if (waiting || !size || !(fresh || again || remark)) return
+      const parcel = gather()
+      if (fresh || again || parcel.stock || parcel.textures) hire(parcel)
+      else { remark = false; if (parcel.marks) send(parcel) }
     },
-    setBounds({ center, radius: r }) {
-      sun.target.position.copy(center)
-      sun.position.copy(center).addScaledVector(LIGHT.sunDir, r * 2)
-      sun.shadow.normalBias = 2.8 * r / SHADOW
-      const c = sun.shadow.camera
-      c.left = c.bottom = -r; c.right = c.top = r
-      c.near = r * 0.5; c.far = r * 3.6
-      c.updateProjectionMatrix()
-      stale = true
-    },
-    touch() { stale = true },
-    // 还在动: 隔一会儿才补一次影子
-    direct() { fresh = true; if (stale && performance.now() - shadedAt > SHADE_MS) reshade() },
-    // 停下来了: 影子补到最新就算完
-    accumulate: reshade,
 
-    drawMarks(any) {
-      if (!any && !marks) return
-      marks = any
-      fresh = true
-      if (!any) return
-      if (!mask) out.uniforms.mask.value = (mask = new THREE.WebGLRenderTarget(...size, { depthBuffer: false })).texture
-      marker.draw(mask)
-    },
-
-    composite(pulse = 0, again = false) {
-      const now = Math.round(pulse * STEPS) / STEPS
-      if (!fresh && !again && now === glow) return
-      fresh = false; glow = now
-      if (shade) { renderer.shadowMap.needsUpdate = true; shade = false }
-      renderer.setClearColor(toned(back.set(BACKDROP), renderer.toneMappingExposure), 1)
-      renderer.render(scene, camera)
-      if (!marks) return
-      out.uniforms.pulse.value = now
-      renderer.autoClear = false
-      quad.render(renderer)
-      renderer.autoClear = true
-    },
-
-    compile: () => renderer.compile(scene, camera),
     dispose() {
-      mask?.dispose(); out.dispose(); quad.dispose(); marker.dispose()
-      sun.dispose(); sky.dispose()
+      if (closed) return
+      closed = true
+      clearInterval(watch)
+      worker.terminate()
+      for (const [, m] of plain) m.dispose()
     },
   }
+  return api
 }

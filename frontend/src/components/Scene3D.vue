@@ -3,6 +3,7 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import { isTouch } from '../composables/device'
+import { logEvent } from '../composables/useClientLog'
 import { sceneCare } from '../composables/useScenePrefs'
 import { notify } from '../composables/useToast'
 import { createViewer } from '../scene3d/viewer'
@@ -31,12 +32,12 @@ const props = defineProps({
 const emit = defineEmits(['select-location', 'select-item', 'duplicate', 'remove', 'drag', 'cancel', 'use-plan'])
 
 const host = ref(null), tool = ref(null)
-// boot: 正在准备 (或者让给另一页, 先收起来了) | on: 画着呢 | failed: 没有 WebGL | lost: 画布被系统收走, 自己重来也不行
+// boot: 正在准备 (或者让给另一页, 先收起来了) | on: 画着呢 | lost: 停了, 自己重来也不行
 const phase = ref('boot')
 const sizing = ref(false), snap = ref(true), topDown = ref(false)
 const hover = ref(null)          // { name, x, y }
 const peeking = ref(false)
-let viewer = null
+let viewer = null, loading = null        // loading: 屋子还没搭好的那个, 搭好了才成为 viewer
 
 const cssHeight = computed(() => (typeof props.height === 'number' ? `${props.height}px` : props.height))
 const chosen = computed(() => (props.editable && props.selectedLocationId != null ? props.locations.find((l) => l.id === props.selectedLocationId) : null))
@@ -51,11 +52,11 @@ const fingerprint = computed(() => [
   ...(props.locations || []).map((l) => [l.id, l.parent_id, l.kind, l.name, JSON.stringify(l.geometry ?? null)].join(':')),
 ].join('|'))
 let shown = null
-function sync() {
-  if (!viewer || shown === fingerprint.value) return
+function news() {
   shown = fingerprint.value
-  viewer.setData({ locations: props.locations || [], items: props.items || [], activeHomeId: props.activeHomeId })
+  return { locations: props.locations || [], items: props.items || [], activeHomeId: props.activeHomeId }
 }
+function sync() { if (viewer && shown !== fingerprint.value) viewer.setData(news()) }
 
 const wanted = computed(() => {
   const ids = props.highlightItemIds?.length ? props.highlightItemIds : props.highlightItemId ? [props.highlightItemId] : []
@@ -135,17 +136,19 @@ function onKey(e) {
 }
 
 // ---- 打开、收起 ----
-let active = true, care = null, again = 0, worked = false
+let active = true, care = null, again = 0
 let spot = null                  // 收起来之前看着哪儿, 再打开时接着看: { home, view }
-let drops = [], back = -Infinity // 最近一分钟里画布被收走的时刻, 上次回到前台的时刻
+let drops = [], back = -Infinity // 最近一分钟里停过的时刻, 上次回到前台的时刻
 
-function open() {
+async function open() {
   close()
   phase.value = 'boot'
   if (!active || document.hidden || !host.value?.clientWidth) return         // 这会儿看不见: 露出来的时候再开
   care = sceneCare.open(close)
+  care.at('建画面')
+  let v = null
   try {
-    viewer = createViewer(host.value, {
+    v = loading = createViewer(host.value, {
       lite: props.lowQuality,
       onPick,
       onSelect: (id) => emit('select-location', id),
@@ -159,12 +162,22 @@ function open() {
       onLost,
       corner: () => (tool.value ? [tool.value.offsetWidth + 20, tool.value.offsetHeight + 20] : null),
     })
+    v.setOpenRooms(props.showItemsInRoomIds || [])
+    care.at('搭屋子')
+    if (!await v.load(news()) || loading !== v) return
   } catch (e) {
-    console.warn('3D 画面启动失败', e)
+    if (loading !== v) return
+    close()
     care.stop()
-    phase.value = worked ? 'lost' : 'failed'           // 刚才还能画的, 不是没有 WebGL, 是显存还没腾出来
-    return
+    logEvent('warning', `3D 建不起来 (${props.lowQuality ? '省电' : '完整'}画质): ${e?.message || e}`)
+    if (props.lowQuality) { phase.value = 'lost'; return }
+    sceneCare.ease()                         // 没有 WebGL, 或者显卡正忙不过来: 省电画质用不着它。画质一变, 下面会照新的重开
+    return notify('这台设备的显卡画不了 3D，换成了省电画质')
   }
+  care.at('等第一张图')
+  viewer = v; loading = null
+  // 搭的这会儿里可能又改了什么, 都按眼下的来
+  if (!active) viewer.setActive(false)
   viewer.arranger.setSnap(snap.value)
   viewer.setEditable(props.editable)
   viewer.setOpenRooms(props.showItemsInRoomIds || [])
@@ -176,27 +189,28 @@ function open() {
 }
 function close() {
   clearTimeout(again); again = 0
-  if (!viewer) return
-  const view = viewer.spot
-  spot = view && { home: props.activeHomeId, view }
-  viewer.dispose()
-  viewer = shown = null
+  if (!viewer && !loading) return
+  if (viewer) { const view = viewer.spot; spot = view && { home: props.activeHomeId, view } }
+  (viewer || loading).dispose()
+  viewer = loading = shown = null
   care.stop()
   phase.value = 'boot'
   hover.value = null; sizing.value = false
 }
-// 搭屋子要占住页面一小会儿 (旧平板上将近一秒): 先让页面把别的画出来
-const wake = () => { if (!viewer && !again && phase.value === 'boot') again = setTimeout(open, 50) }
+// 先让页面把别的画出来, 再去搭屋子
+const wake = () => { if (!viewer && !loading && !again && phase.value === 'boot') again = setTimeout(open, 50) }
 function restart() { close(); phase.value = 'boot'; wake() }
 function onReady() {
-  phase.value = 'on'; worked = true
+  phase.value = 'on'
+  care.drawn()
   if (sceneCare.eased) { sceneCare.eased = false; notify('上次打开 3D 时页面卡住了，这次换成了省电画质') }
 }
 
-// 画布被系统收走了, 多半是显存不够。先把占着的都放掉, 再看要不要自己重来: 切到别的应用时收走的不算, 回来接着画;
-// 眼前收走的, 完整画质就换成省电的 (电脑上先照原样再试一次), 省电的也再试一次。还不行就停下来等人点。
-function onLost() {
+// 画面停了 (画布被系统收走、算图的线程没了), 多半是内存不够。先把占着的都放掉, 再看要不要自己重来: 切到别的应用时
+// 停的不算, 回来接着画; 眼前停的, 完整画质就换成省电的 (电脑上先照原样再试一次), 省电的也再试一次。还不行就等人点。
+function onLost(why) {
   close()
+  logEvent('warning', `3D 停了 (${props.lowQuality ? '省电' : '完整'}画质): ${why}`)
   const now = performance.now()
   if (document.hidden || !active) return
   if (now - back > 3000) {
@@ -231,7 +245,7 @@ onBeforeUnmount(() => {
 
 watch(fingerprint, sync)
 watch(wanted, applyHighlight)
-watch(() => props.lowQuality, () => { if (phase.value !== 'failed') restart() })       // 两种画质用的东西全不一样, 重建一个
+watch(() => props.lowQuality, restart)                // 两种画质用的东西全不一样, 重建一个
 watch(() => props.editable, (v) => { sizing.value = false; hover.value = null; viewer?.setEditable(v) })
 watch(() => props.selectedLocationId, (v) => { if (v == null || drawn.value) sizing.value = false; sync(); viewer?.select(v) })
 watch(() => (props.showItemsInRoomIds || []).join(','), () => viewer?.setOpenRooms(props.showItemsInRoomIds || []))
@@ -246,12 +260,12 @@ defineExpose({ focusItem, focusItems, focusLocation, fitAll, bringIn, carry, roo
   <div class="scene relative overflow-hidden" :style="{ height: cssHeight }" @pointermove="onPointerMove">
     <div ref="host" class="absolute inset-0"></div>
 
-    <div v-if="phase === 'failed' || phase === 'lost'" class="absolute inset-0 grid place-items-center bg-[#e6e2da] p-6 text-center">
+    <div v-if="phase === 'lost'" class="absolute inset-0 grid place-items-center bg-[#e6e2da] p-6 text-center">
       <div class="max-w-xs text-sm leading-relaxed text-slate-600">
-        <p class="font-medium text-slate-800">{{ phase === 'lost' ? '3D 画面停下来了' : '这台设备打不开 3D 画面' }}</p>
-        <p class="mt-1">{{ phase === 'lost' ? '内存不够，被系统关掉了。别的功能照常能用。' : '浏览器没有启用 WebGL。换一个浏览器，或在「空间」页用平面图查看。' }}</p>
-        <div v-if="phase === 'lost' || hasPlan" class="mt-3 flex justify-center gap-2">
-          <button v-if="phase === 'lost'" type="button" class="btn btn-secondary" @click="retry">再试一次</button>
+        <p class="font-medium text-slate-800">3D 画面停下来了</p>
+        <p class="mt-1">可能是内存不够，被系统停掉了。别的功能照常能用。</p>
+        <div class="mt-3 flex justify-center gap-2">
+          <button type="button" class="btn btn-secondary" @click="retry">再试一次</button>
           <button v-if="hasPlan" type="button" class="btn btn-secondary" @click="emit('use-plan')">看平面图</button>
         </div>
       </div>

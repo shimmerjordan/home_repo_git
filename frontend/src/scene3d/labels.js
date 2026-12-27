@@ -11,7 +11,7 @@ export function createLabels({ lite = false } = {}) {
   const COLS = 8, ROWS = lite ? 20 : 32, S = lite ? 0.625 : 1, W = 256 * S, H = 64 * S
   const canvas = document.createElement('canvas')
   canvas.width = COLS * W; canvas.height = ROWS * H
-  const g = canvas.getContext('2d')
+  const g = canvas.getContext('2d', { willReadFrequently: lite })      // 省电画质要整张读出来, 交给算图的线程
   const texture = new THREE.CanvasTexture(canvas)
   texture.colorSpace = THREE.SRGBColorSpace
   texture.anisotropy = lite ? 4 : 8

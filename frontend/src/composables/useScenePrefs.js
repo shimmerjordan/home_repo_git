@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { isTouch, isWeak } from './device'
 import { createGuard } from './sceneGuard'
+import { logEvent } from './useClientLog'
 
 function kept(key, read, write = String) {
   let raw = null
@@ -23,6 +24,8 @@ try { store = window.localStorage } catch {}
 const touch = isTouch()
 const guard = createGuard(store, { on: touch })
 const held = kept('storage.scene3d.held', (s) => s === '1', bit)
+const NAMES = { full: '完整画质', lite: '省电画质' }
+if (guard.fell) logEvent('error', `上次打开 3D 时页面没了: ${NAMES[guard.fell]}, 停在「${guard.where}」`)
 if (guard.fell === 'full') lowQuality.value = true
 if (guard.fell === 'lite') held.value = true
 const autoScene = !weak && !held.value
@@ -60,13 +63,17 @@ export function useScenePrefs(locations) {
 }
 
 // 画面那边用
-let drawing = null                        // 现在占着显存的那个画面, 调它就让出来
+let drawing = null                        // 现在占着内存的那个画面, 调它就让出来
 export const sceneCare = {
   eased: guard.fell === 'full',           // 上次完整画质把页面拖垮了, 这次是降了档打开的
-  // 准备开画了。平板、手机和省电画质: 语音页和空间页只留最后看的那个画面, 不占两份显存
+  // 准备开画了。平板、手机和省电画质: 语音页和空间页只留最后看的那个画面, 不占两份内存
   open(close) {
     if (touch || lowQuality.value) { if (drawing !== close) drawing?.(); drawing = close }
-    return guard.start(lowQuality.value ? 'lite' : 'full', () => { if (lowQuality.value) held.value = false })
+    const level = lowQuality.value ? 'lite' : 'full'
+    return guard.start(level, ({ first, done }) => {
+      if (level === 'lite') held.value = false
+      logEvent('info', `3D 打开了: ${NAMES[level]}, 第一张图 ${first} 毫秒, 画完 ${done} 毫秒`)
+    })
   },
   ease() { lowQuality.value = true },     // 完整画质太吃力, 换成省电的
 }
