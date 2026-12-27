@@ -1,10 +1,10 @@
 <script setup>
 // 语音页: 左边说话、看结果, 右边在家里把东西指出来。一次对话怎么一步步走在 useVoiceSession 里。
-import { computed, defineAsyncComponent, h, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { shortPath } from '../composables/places'
-import { isLowEndDevice } from '../composables/sceneLayout'
 import { useInventoryStore } from '../composables/useInventoryStore'
 import { useNav } from '../composables/useNav'
+import { Scene3D, useScene } from '../composables/useScene'
 import { useScenePrefs } from '../composables/useScenePrefs'
 import { api } from '../api'
 import { fail, notify } from '../composables/useToast'
@@ -17,11 +17,6 @@ import PlanReview from './PlanReview.vue'
 import TodoList from './TodoList.vue'
 import Waveform from './Waveform.vue'
 
-const Scene3D = defineAsyncComponent({
-  loader: () => import('./Scene3D.vue'),
-  loadingComponent: { render: () => h('div', { class: 'skeleton h-full' }) },
-  delay: 0,
-})
 const FEW = 8                  // 结果先列这么多件
 
 const props = defineProps({
@@ -143,20 +138,12 @@ const groups = computed(() => {
 const missing = computed(() => (result.value?.missing || []).map((m) => m.name).join('、'))
 
 // ---- 在 3D 里指出来 ----
-const scene = ref(null)
+const { scene, holdScene, withScene } = useScene()
 const stage = ref(null)
 const lit = ref([])
-const { lowQuality, openRoomIds, activeHomeId, reveal } = useScenePrefs(locations)
-// 旧设备(如 iPad 2019)上 three.js 那一坨又大又慢, 打开语音页先不加载 3D,
-// 等用户真要看位置时再挂上。会话内记住, 刷新后仍旧按需。
-const sceneOn = ref(!isLowEndDevice())
-let sceneQueued = null
-watch(scene, (s) => { if (s && sceneQueued) { const work = sceneQueued; sceneQueued = null; work(s) } })
-function withScene(work) {                 // 要动 3D 的入口都走这里: 没挂载就先挂载, 挂好再补做
-  if (scene.value) { work(scene.value); return }
-  sceneOn.value = true
-  sceneQueued = work
-}
+const { lowQuality, held, autoScene, openRoomIds, activeHomeId, reveal } = useScenePrefs(locations)
+// 旧设备上先不开 3D, 等人要看位置时再开。这次打开期间一直记着, 刷新后重新等
+const sceneOn = ref(autoScene)
 
 function targets(r) {
   if (r.recommendations?.length) return r.recommendations.map((x) => x.item_id)
@@ -193,7 +180,8 @@ async function corrected(itemId) {      // 改到另一件上了, 3D 里也改�
   reveal([byId.value.get(itemId).location_id])
   lit.value = [itemId]
 }
-async function look(work) {            // 窄屏上 3D 可能在屏幕外面
+async function look(work) {            // 3D 可能还没开, 窄屏上还可能在屏幕外面
+  sceneOn.value = true
   await nextTick()
   stage.value?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
   withScene(work)
@@ -202,7 +190,7 @@ function openItem(row) {
   openRow.value = openRow.value === row.key ? '' : row.key
   if (!openRow.value) return
   reveal([byId.value.get(row.id)?.location_id])
-  nextTick(() => withScene((s) => s.focusItems([row.id])))
+  if (sceneOn.value) nextTick(() => withScene((s) => s.focusItems([row.id])))          // 只是想取用, 别为它去开 3D
 }
 function lookAt(spotId) {
   if (!spotId) return
@@ -302,7 +290,7 @@ function lookAt(spotId) {
                   </button>
                   <div v-if="openRow === row.key" class="flex flex-wrap items-center gap-2 px-2 pb-2 pt-1">
                     <ItemQuickActions :item-id="row.id" :locations="locations" />
-                    <button type="button" class="btn btn-ghost lg:hidden" @click="look((s) => s.focusItems([row.id]))">看在哪</button>
+                    <button type="button" :class="['btn btn-ghost', sceneOn && 'lg:hidden']" @click="look((s) => s.focusItems([row.id]))">看在哪</button>
                   </div>
                 </div>
               </div>
@@ -351,13 +339,12 @@ function lookAt(spotId) {
 
     <section v-if="!ready || locations.length" ref="stage" class="stage card overflow-hidden" aria-label="东西在家里的位置">
       <div v-if="!ready" class="skeleton h-full" />
-      <Scene3D v-else-if="sceneOn" ref="scene" height="100%" :locations="locations" :items="items" :active-home-id="activeHomeId" :low-quality="lowQuality"
+      <Scene3D v-else-if="sceneOn" :ref="holdScene" height="100%" :locations="locations" :items="items" :active-home-id="activeHomeId" :low-quality="lowQuality"
         :show-items-in-room-ids="openRoomIds" :highlight-item-ids="lit" />
-      <!-- 旧设备上先不加载 3D (包大、初始化慢), 点一下或点结果里的“看在哪”再挂上 -->
-      <div v-else class="grid h-full place-items-center p-4 text-center">
+      <div v-else class="grid h-full place-items-center bg-[#e6e2da] p-4 text-center">
         <div>
-          <button type="button" class="btn btn-secondary" @click="sceneOn = true">显示 3D 画面</button>
-          <p class="hint mt-2">这台设备较旧，3D 画面改为按需加载，打开更快</p>
+          <button type="button" class="btn btn-secondary" @click="sceneOn = true"><Icon name="cube" :size="18" />显示 3D 画面</button>
+          <p class="mt-2 text-sm leading-6 text-slate-600">{{ held ? '上次打开 3D 时页面卡住了，这次先不自动打开' : '这台设备较旧，要看的时候再打开，页面更快' }}</p>
         </div>
       </div>
     </section>

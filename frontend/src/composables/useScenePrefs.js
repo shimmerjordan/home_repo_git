@@ -1,6 +1,7 @@
 // 3D 画面的几个开关, 和"现在看的是哪个家"。语音页和空间页共用一份, 只记在这台设备上。
 import { computed, ref, watch } from 'vue'
-import { isLowEndDevice } from './sceneLayout'
+import { isTouch, isWeak } from './device'
+import { createGuard } from './sceneGuard'
 
 function kept(key, read, write = String) {
   let raw = null
@@ -11,9 +12,20 @@ function kept(key, read, write = String) {
 }
 const bit = (v) => (v ? '1' : '0')
 
-const lowQuality = kept('storage.scene3d.lowQuality', (s) => (s === '0' || s === '1' ? s === '1' : isLowEndDevice()), bit)
+const weak = isWeak()
+const lowQuality = kept('storage.scene3d.lowQuality', (s) => (s === '0' || s === '1' ? s === '1' : weak), bit)
 const openAll = kept('storage.scene3d.openAll', (s) => s === '1', bit)
 const chosenHome = kept('storage.activeHomeId', (s) => (s === 'all' ? s : +s || null))     // null = 没选过
+
+// 3D 要不要自己打开: 旧设备等人点; 省电画质也把页面拖垮过的, 哪种设备都等人点, 直到有一次撑住了。
+let store = null
+try { store = window.localStorage } catch {}
+const touch = isTouch()
+const guard = createGuard(store, { on: touch })
+const held = kept('storage.scene3d.held', (s) => s === '1', bit)
+if (guard.fell === 'full') lowQuality.value = true
+if (guard.fell === 'lite') held.value = true
+const autoScene = !weak && !held.value
 
 export function useScenePrefs(locations) {
   const byId = computed(() => new Map(locations.value.map((l) => [l.id, l])))
@@ -44,5 +56,17 @@ export function useScenePrefs(locations) {
 
   const openRoomIds = computed(() => (openAll.value ? locations.value.filter((l) => l.kind === 'room').map((l) => l.id) : []))
 
-  return { lowQuality, openAll, openRoomIds, homes, canPickHome, activeHomeId, pickHome, homeOf, reveal }
+  return { lowQuality, held, autoScene, openAll, openRoomIds, homes, canPickHome, activeHomeId, pickHome, homeOf, reveal }
+}
+
+// 画面那边用
+let drawing = null                        // 现在占着显存的那个画面, 调它就让出来
+export const sceneCare = {
+  eased: guard.fell === 'full',           // 上次完整画质把页面拖垮了, 这次是降了档打开的
+  // 准备开画了。平板、手机和省电画质: 语音页和空间页只留最后看的那个画面, 不占两份显存
+  open(close) {
+    if (touch || lowQuality.value) { if (drawing !== close) drawing?.(); drawing = close }
+    return guard.start(lowQuality.value ? 'lite' : 'full', () => { if (lowQuality.value) held.value = false })
+  },
+  ease() { lowQuality.value = true },     // 完整画质太吃力, 换成省电的
 }

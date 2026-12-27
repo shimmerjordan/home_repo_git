@@ -6,6 +6,8 @@
 // iPad 也扛得住: 每一帧的开销和普通阴影没有区别。
 //
 // 镜头在动时用一次成像的近似版 (太阳硬影子 + 正上方补光 + 半球光), 停下约 150ms 后淡入累积结果。
+//
+// 这一套要一两百兆显存, 旧平板吃不消。省电画质走另一条短得多的路, 见 lite.js。
 import * as THREE from 'three'
 import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js'
 
@@ -13,7 +15,7 @@ const PI = Math.PI
 export const BACKDROP = '#e6e2da'
 
 // 光照预算 (单位 π: 水平面照度为 1π 时, 画面亮度正好等于材质自己的反照率)。
-const LIGHT = {
+export const LIGHT = {
   sunDir: new THREE.Vector3(-0.45, 0.78, 0.6).normalize(),   // 从左前上方来: 正面亮、右侧面落在阴影里, 体积感最好
   sunColor: '#fff0e0', sun: 0.52,
   skyColor: '#eef3ff', sky: 0.42,
@@ -50,7 +52,36 @@ function studio() {
   return { scene: s, dispose() { box.dispose(); quad.dispose(); s.traverse((o) => [].concat(o.material || []).forEach((m) => m.dispose())) } }
 }
 
-const VERT = 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }'
+export const VERT = 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }'
+
+// 要描边的东西单独画进一张小图: 图层 1 = 高亮 (红), 图层 2 = 选中 (绿), 边缘由最后那一步去找。
+export function createMarker({ renderer, scene, camera }) {
+  const flat = [
+    new THREE.MeshBasicMaterial({ color: 0xff0000, side: THREE.DoubleSide, depthTest: false }),
+    new THREE.MeshBasicMaterial({ color: 0x00ff00, side: THREE.DoubleSide, depthTest: false, blending: THREE.AdditiveBlending }),
+  ]
+  const clear = new THREE.Color()
+  return {
+    draw(mask) {
+      renderer.getClearColor(clear)
+      renderer.setClearColor(0x000000, 0)
+      renderer.setRenderTarget(mask)
+      renderer.clear()
+      renderer.autoClear = false
+      flat.forEach((m, i) => {
+        camera.layers.set(i + 1)
+        scene.overrideMaterial = m
+        renderer.render(scene, camera)
+      })
+      scene.overrideMaterial = null
+      camera.layers.set(0)
+      renderer.autoClear = true
+      renderer.setRenderTarget(null)
+      renderer.setClearColor(clear, 1)
+    },
+    dispose() { for (const m of flat) m.dispose() },
+  }
+}
 
 export function createPipeline({ renderer, scene, camera, materials }) {
   const half = renderer.extensions.has('EXT_color_buffer_half_float') || renderer.extensions.has('EXT_color_buffer_float')
@@ -66,20 +97,10 @@ export function createPipeline({ renderer, scene, camera, materials }) {
   materials.groundUniforms.uBack.value.set(BACKDROP)
 
   // 环境只用来做反射 (金属、瓷、玻璃上映出的亮处), 漫反射由下面几盏灯负责。
-  let env = null
-  function reflect() {
-    const pmrem = new THREE.PMREMGenerator(renderer), white = studio()
-    env?.dispose()
-    env = pmrem.fromScene(white.scene, 0.02)
-    white.dispose(); pmrem.dispose()
-    scene.environment = env.texture
-  }
-  // 显卡上下文丢了再回来, 底色和环境图都要重做一遍, 其余的 three 自己会重传。
-  function restore() {
-    renderer.setClearColor(BACKDROP, 1)
-    reflect()
-  }
-  restore()
+  renderer.setClearColor(BACKDROP, 1)
+  const pmrem = new THREE.PMREMGenerator(renderer), white = studio(), env = pmrem.fromScene(white.scene, 0.02)
+  white.dispose(); pmrem.dispose()
+  scene.environment = env.texture
   materials.shared.uEnvDiffuse.value = 0
 
   // 两盏平行光一直都在、都投影 (着色器里灯的数量一变就要重新编译)。顺序有讲究: 0 太阳, 1 天光。
@@ -183,11 +204,7 @@ export function createPipeline({ renderer, scene, camera, materials }) {
     depthTest: false, depthWrite: false,
   })
   const quad = new FullScreenQuad(add)
-  const flat = [
-    new THREE.MeshBasicMaterial({ color: 0xff0000, side: THREE.DoubleSide, depthTest: false }),
-    new THREE.MeshBasicMaterial({ color: 0x00ff00, side: THREE.DoubleSide, depthTest: false, blending: THREE.AdditiveBlending }),
-  ]
-  const clear = new THREE.Color()
+  const marker = createMarker({ renderer, scene, camera })
 
   const api = {
     samples: 64,
@@ -234,25 +251,10 @@ export function createPipeline({ renderer, scene, camera, materials }) {
       count++
     },
 
-    // 图层 1 = 高亮, 图层 2 = 选中。只在镜头或标记变了的时候重画。
+    // 只在镜头或标记变了的时候重画
     drawMarks(any) {
       out.uniforms.marks.value = any ? 1 : 0
-      if (!any) return
-      renderer.getClearColor(clear)
-      renderer.setClearColor(0x000000, 0)
-      renderer.setRenderTarget(mask)
-      renderer.clear()
-      renderer.autoClear = false
-      flat.forEach((m, i) => {
-        camera.layers.set(i + 1)
-        scene.overrideMaterial = m
-        renderer.render(scene, camera)
-      })
-      scene.overrideMaterial = null
-      camera.layers.set(0)
-      renderer.autoClear = true
-      renderer.setRenderTarget(null)
-      renderer.setClearColor(clear, 1)
+      if (any) marker.draw(mask)
     },
 
     composite(pulse = 0) {
@@ -264,11 +266,16 @@ export function createPipeline({ renderer, scene, camera, materials }) {
       quad.render(renderer)
     },
 
-    restore,
+    // 交给显卡去编译这个场景要用的着色器, 不等它编完。返回还在编的材质
+    compile() {
+      renderer.setRenderTarget(live)
+      const list = renderer.compile(scene, camera)
+      renderer.setRenderTarget(null)
+      return list
+    },
     dispose() {
       for (const t of [live, frame, sum, mask, env]) t.dispose()
-      for (const m of [add, out, ...flat]) m.dispose()
-      quad.dispose()
+      add.dispose(); out.dispose(); quad.dispose(); marker.dispose()
       sun.dispose(); sky.dispose(); fill.dispose()
     },
   }

@@ -69,22 +69,6 @@ function defaultsFor(kind) {
   return KIND_DEFAULTS[kind] || KIND_DEFAULTS.other
 }
 
-// Best-effort detection of mobile / touch / low-power devices so we can default
-// to a "low quality" 3D mode (no shadows, no per-room lights). Users can flip the
-// switch in the 3D viewer's toolbar if they want pretty visuals.
-export function isLowEndDevice() {
-  if (typeof window === 'undefined') return false
-  const ua = (navigator.userAgent || '') + ''
-  if (/iPad|iPhone|iPod|Android/i.test(ua)) return true
-  // iPadOS 13+ reports as MacIntel + multi-touch.
-  if (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1) return true
-  // Generic coarse-pointer touch device.
-  try {
-    if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) return true
-  } catch {}
-  return false
-}
-
 // Polygon helpers — used for non-rectangular rooms. Polygon points are [x, z]
 // in metres, RELATIVE to the room's geometry.x / geometry.z anchor.
 export function polygonBBox(poly) {

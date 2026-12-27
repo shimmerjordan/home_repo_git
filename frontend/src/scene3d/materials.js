@@ -8,6 +8,7 @@
 //
 // 贴图都是 CC0: 木头 (plywood)、地板 (laminate_floor_02) 来自 Poly Haven; 布 (Fabric036)、
 // 大理石 (Marble012) 来自 ambientCG; 瓷砖是拿 ambientCG 的 Plaster001 和 Marble012 拼的。
+// tex/small/ 是同样几张颜色图缩小的, 给省电画质用。
 import * as THREE from 'three'
 import woodUrl from './tex/wood.webp'
 import woodNUrl from './tex/wood_n.webp'
@@ -19,6 +20,11 @@ import tileNUrl from './tex/tile_n.webp'
 import fabricUrl from './tex/fabric.webp'
 import fabricNUrl from './tex/fabric_n.webp'
 import marbleUrl from './tex/marble.webp'
+import woodSmall from './tex/small/wood.webp'
+import floorSmall from './tex/small/floor.webp'
+import tileSmall from './tex/small/tile.webp'
+import fabricSmall from './tex/small/fabric.webp'
+import marbleSmall from './tex/small/marble.webp'
 
 // wood / fabric / marble 三张贴图的平均反照率归一化成了 0.62, 乘回来之后顶点色就等于
 // 最终的平均颜色 —— 调色时所见即所得。
@@ -88,7 +94,10 @@ function placeholder(css) {
   return c
 }
 
-export function createMaterials({ anisotropy = 4, onLoad } = {}) {
+// lite: 省电画质。只认颜色和花纹, 凹凸、反光都不要: 着色器短得多, 全场也只剩五份要编译。
+const PLAIN = ['map', 'color', 'side', 'transparent', 'opacity', 'depthWrite']
+
+export function createMaterials({ anisotropy = 4, lite = false, onLoad } = {}) {
   const shared = { uEnvDiffuse: { value: 1 }, uSeed: { value: new THREE.Vector2() } }
   const textures = []
   let disposed = false
@@ -113,7 +122,10 @@ export function createMaterials({ anisotropy = 4, onLoad } = {}) {
     return t
   }
   const MID = '#cdcdcd'               // 线性 0.62
-  const T = {
+  const T = lite ? {
+    wood: tex(woodSmall, MID, true), floor: tex(floorSmall, '#b99a78', true), tile: tex(tileSmall, '#d9d5ce', true),
+    fabric: tex(fabricSmall, MID, true), marble: tex(marbleSmall, MID, true),
+  } : {
     wood: tex(woodUrl, MID, true), woodN: tex(woodNUrl, '#8080ff'),
     floor: tex(floorUrl, '#b99a78', true), floorN: tex(floorNUrl, '#8080ff'), floorR: tex(floorRUrl, '#616161'),
     tile: tex(tileUrl, '#d9d5ce', true), tileN: tex(tileNUrl, '#8080ff'),
@@ -123,19 +135,24 @@ export function createMaterials({ anisotropy = 4, onLoad } = {}) {
 
   function patch(mat, extra) {
     mat.onBeforeCompile = (sh) => {
-      Object.assign(sh.uniforms, shared)
-      sh.fragmentShader = sh.fragmentShader
-        .replace('#include <common>', '#include <common>\nuniform float uEnvDiffuse; uniform vec2 uSeed;')
-        .replace('#include <shadowmap_pars_fragment>', SHADOWS)
-        .replace('#include <lights_fragment_begin>', DIR_LIGHTS)
-        .replace('#include <lights_fragment_maps>', ENV_MAPS)
-        .replace('#include <aomap_fragment>', VERTEX_AO)
+      if (!lite) {
+        Object.assign(sh.uniforms, shared)
+        sh.fragmentShader = sh.fragmentShader
+          .replace('#include <common>', '#include <common>\nuniform float uEnvDiffuse; uniform vec2 uSeed;')
+          .replace('#include <shadowmap_pars_fragment>', SHADOWS)
+          .replace('#include <lights_fragment_begin>', DIR_LIGHTS)
+          .replace('#include <lights_fragment_maps>', ENV_MAPS)
+      }
+      sh.fragmentShader = sh.fragmentShader.replace('#include <aomap_fragment>', VERTEX_AO)
       extra?.(sh)
     }
     mat.customProgramCacheKey = () => 'storage' + (extra ? extra.name : '')
     return mat
   }
-  const std = (o, extra) => patch(new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0, ...o }), extra)
+  const only = (o) => Object.fromEntries(Object.entries(o).filter(([k]) => PLAIN.includes(k)))
+  const std = (o, extra) => patch(lite
+    ? new THREE.MeshLambertMaterial({ vertexColors: true, ...only(o) })
+    : new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0, ...o }), extra)
   const tinted = (o) => { const m = std(o); m.color.setScalar(NORM); return m }
 
   // 地面: 离屋子越远越淡进背景色, 看不到"地板边缘"。
@@ -176,8 +193,10 @@ export function createMaterials({ anisotropy = 4, onLoad } = {}) {
     glass: std({ roughness: 0.04, transparent: true, opacity: 0.16, depthWrite: false, side: THREE.DoubleSide }),
     ground: std({ roughness: 1 }, groundFade),
   }
-  M.fabric.normalScale.set(0.9, 0.9)
-  M.floor.normalScale.set(0.5, 0.5)
+  if (!lite) {
+    M.fabric.normalScale.set(0.9, 0.9)
+    M.floor.normalScale.set(0.5, 0.5)
+  }
   M.floor.color.setRGB(1.16, 1.21, 1.31)      // 原图偏黄偏深, 提亮成浅橡木色
 
   // 挡在目标前面的家具临时换成这个: 只剩一层淡影, 不写深度。

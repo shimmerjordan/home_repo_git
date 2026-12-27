@@ -4,9 +4,11 @@
 // 按需渲染: 镜头停下、门开到位、光线累积完就彻底停帧, 一帧都不多画。所有改动都要经过 wake()。
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import { isTouch } from '../composables/device.js'
 import { catalogFor, pointInPolygon } from '../composables/sceneLayout.js'
 import { createArranger } from './arrange.js'
 import { createLabels } from './labels.js'
+import { createLitePipeline } from './lite.js'
 import { createMaterials } from './materials.js'
 import { createPipeline } from './pipeline.js'
 import { createStage } from './stage.js'
@@ -17,19 +19,26 @@ const HOME_VIEW = { az: 24 * RAD, el: 50 * RAD }
 const SETTLE_MS = 140            // 镜头停多久才开始累积
 const GLIDE = 0.12               // 松手后的惯性, 越小滑得越远
 const PULSE_MS = 3000
+const COMPILE_MS = 10000         // 等着色器编译最多这么久。到点还没说编好就直接画, 总比一直等着强
 const SMALL = 64                 // 在画面里不到这么多像素的, 选中以后没法摆
 
 const smooth = (t) => t * t * t * (t * (6 * t - 15) + 10)
 const wrapAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a))
 
+// lite: 省电画质, 见 lite.js。中途不能换, 要换就重建一个。
 // corner: 右上角有按钮压着的那一块 [宽, 高], 名字标签会让开。
+// onReady(): 第一帧画出来了。onSettled(): 头一次画完停下来了。
+// onLost(): 画布被系统收走了, 这一个已经废了, 只能 dispose 掉重建。
 // onSelect(id | null): 摆家具时选中了哪件。onArrange(changes, step) → Promise: 摆完要存的, 返回 false 就照原样重画。
 // onDrag(真的拖起来了?)、onCancel(id): 见 arrange.js。
-export function createViewer(host, { onPick, onHover, onSelect, onArrange, onDrag, onCancel, onDoubleClick, corner } = {}) {
-  const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' })
-  renderer.toneMapping = THREE.NeutralToneMapping
-  const canvas = renderer.domElement
+export function createViewer(host, { lite = false, onPick, onHover, onSelect, onArrange, onDrag, onCancel, onDoubleClick, onReady, onSettled, onLost, corner } = {}) {
+  const canvas = document.createElement('canvas')
   canvas.className = 'scene-canvas'
+  // 赶在 three 自己的处理之前拦下: 它会让浏览器把上下文原样还回来, 显存不够的时候就成了还一次、垮一次
+  const lost = (e) => { e.stopImmediatePropagation(); stop(); onLost?.() }
+  canvas.addEventListener('webglcontextlost', lost)
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: lite, powerPreference: lite ? 'low-power' : 'high-performance' })
+  renderer.toneMapping = THREE.NeutralToneMapping
   const tagLayer = document.createElement('div')
   tagLayer.className = 'scene-tags'
   host.append(canvas, tagLayer)
@@ -37,12 +46,15 @@ export function createViewer(host, { onPick, onHover, onSelect, onArrange, onDra
   const scene = new THREE.Scene()
   const camera = new THREE.PerspectiveCamera(32, 1, 0.05, 200)
   const materials = createMaterials({
-    anisotropy: Math.min(8, renderer.capabilities.getMaxAnisotropy()),
+    lite,
+    anisotropy: Math.min(lite ? 4 : 8, renderer.capabilities.getMaxAnisotropy()),
     onLoad() { dirty = true; wake() },
   })
-  const labels = createLabels()
+  const labels = createLabels({ lite })
   materials.setPrintTexture(labels.texture)
-  const pipeline = createPipeline({ renderer, scene, camera, materials })
+  const pipeline = (lite ? createLitePipeline : createPipeline)({ renderer, scene, camera, materials })
+  const touch = isTouch()                    // 平板和手机: 分辨率低一档, 光线少累积几遍
+  if (touch) pipeline.samples = 48
   const stage = createStage({ scene, materials, labels })
 
   const controls = new OrbitControls(camera, canvas)
@@ -58,13 +70,32 @@ export function createViewer(host, { onPick, onHover, onSelect, onArrange, onDra
   // ---------- 循环 ----------
   let raf = 0, last = 0, inLoop = false, disposed = false
   let pageVisible = !document.hidden, inView = true, active = true
-  let dirty = true, marksDirty = true, lastMove = 0, pulseUntil = 0, ghostsStale = false
+  let ready = false, drawn = false, settled = false        // 着色器编好了、画出过东西、停下来过
+  let dirty = true, marksDirty = true, repaint = false, lastMove = 0, pulseUntil = 0, ghostsStale = false
   const lastPose = new THREE.Matrix4(), tweens = new Set()
 
-  const canRender = () => !disposed && pageVisible && inView && active && canvas.width > 1
+  const canRender = () => ready && !disposed && pageVisible && inView && active && canvas.width > 1
   // controls.update() 会在循环里同步触发 change → wake, inLoop 挡住这种重入排帧。
   function wake() { if (!raf && !inLoop && canRender()) raf = requestAnimationFrame(frame) }
   function stop() { if (raf) cancelAnimationFrame(raf); raf = 0; last = 0 }
+  // 离开过又回来: 浏览器可能已经把画布清了, 哪怕什么都没变也重画一次
+  function resume() { repaint = true; wake() }
+
+  // 着色器交给显卡进程去编, 编好再开画。在主线程上等的话, 旧平板会整页好几秒点不动。
+  let compiling = null
+  function compile() {
+    ready = false
+    stop()
+    const left = compiling = pipeline.compile(), until = performance.now() + COMPILE_MS
+    const check = () => {
+      if (disposed || left !== compiling) return
+      for (const m of left) if (renderer.properties.get(m).currentProgram?.isReady() !== false) left.delete(m)
+      if (left.size && performance.now() < until) return setTimeout(check, 30)
+      ready = true
+      wake()
+    }
+    check()
+  }
 
   // 走进屋里平视的时候满眼都是背光的墙和柜子里面, 像眼睛适应一样把曝光提上来; 退远、抬高就回到 1。
   function exposure() {
@@ -103,12 +134,15 @@ export function createViewer(host, { onPick, onHover, onSelect, onArrange, onDra
       }
       if (marksDirty) { pipeline.drawMarks(stage.marked); marksDirty = false }
       exposure()
-      pipeline.composite(pulse(now))
+      pipeline.composite(pulse(now), repaint)
+      repaint = false
       placeTags()
       arranger.place()
       busy = moved || alive || dirty || ghostsStale || tweens.size > 0 || !pipeline.done || now < pulseUntil
     } finally { inLoop = false }
     if (busy) wake(); else last = 0
+    if (!drawn) { drawn = true; onReady?.() }
+    if (!busy && !settled) { settled = true; onSettled?.() }
   }
   const pulse = (now) => {
     const left = pulseUntil - now
@@ -515,14 +549,13 @@ export function createViewer(host, { onPick, onHover, onSelect, onArrange, onDra
     onDrag, onCancel,
   })
 
-  // ---------- 尺寸 / 画质 ----------
-  let lowQuality = false
+  // ---------- 尺寸 ----------
   function resize() {
     const w = host.clientWidth, h = host.clientHeight
     if (!w || !h) return
     taken = corner?.() || taken
-    const dpr = Math.min(window.devicePixelRatio || 1, lowQuality ? 1.5 : 2)
-    const pw = Math.round(w * dpr), ph = Math.round(h * dpr)
+    const dpr = Math.min(window.devicePixelRatio || 1, lite || touch ? 1.5 : 2)
+    const pw = Math.floor(w * dpr), ph = Math.floor(h * dpr)         // 取整要和 three 建画布时一样, 不然永远差一个像素, 每量一次就当成变了大小
     if (canvas.width === pw && canvas.height === ph) return
     const refit = homeView && Math.abs(view().dist - homeView.dist) < 1e-3
     renderer.setPixelRatio(dpr)
@@ -535,11 +568,9 @@ export function createViewer(host, { onPick, onHover, onSelect, onArrange, onDra
     wake()
   }
 
-  const onVisibility = () => { pageVisible = !document.hidden; if (pageVisible) wake(); else stop() }
-  const onRestored = () => { pipeline.restore(); dirty = true; wake() }
+  const onVisibility = () => { pageVisible = !document.hidden; if (pageVisible) resume(); else stop() }
   document.addEventListener('visibilitychange', onVisibility)
-  canvas.addEventListener('webglcontextrestored', onRestored)
-  const sizes = new ResizeObserver(resize), sight = new IntersectionObserver(([e]) => { inView = e.isIntersecting; if (inView) wake(); else stop() })
+  const sizes = new ResizeObserver(resize), sight = new IntersectionObserver(([e]) => { inView = e.isIntersecting; if (inView) resume(); else stop() })
   sizes.observe(host); sight.observe(host)
   resize()
 
@@ -555,6 +586,7 @@ export function createViewer(host, { onPick, onHover, onSelect, onArrange, onDra
     pipeline.setBounds(sphere)
     const some = stage.recs.size > 0
     if ((some && !populated) || shownHome !== data.activeHomeId) fitAll(false)
+    if ((some && !populated) || !compiling) compile()
     populated = some; shownHome = data.activeHomeId
     lookAtWalls()
     ghostsStale = focused.length > 0
@@ -576,11 +608,15 @@ export function createViewer(host, { onPick, onHover, onSelect, onArrange, onDra
     },
     setEditable(on) { arranger.setOn(on); stage.select(selected, arranger.on); marksDirty = true; wake() },
     arranger, bringIn, lookDown, setCover, roomInView,
-    setQuality(low) { lowQuality = !!low; pipeline.samples = low ? 48 : 64; resize(); wake() },
-    setActive(on) { active = on; if (on) { resize(); wake() } else stop() },
+    setActive(on) { active = on; if (on) { resize(); resume() } else stop() },
     focusItems, focusLocation, clearHighlight, fitAll,
     resize, wake, pickAt, view, setView(v) { flight?.stop(); setView(v); wake() },
-    get settled() { return !raf && !tweens.size && pipeline.done },
+    // 眼下的视角。还停在全景就是 null: 画面大小变了要重新装满, 记下来反而不对
+    get spot() {
+      const v = view(), h = homeView
+      return h && Math.abs(v.dist - h.dist) + Math.abs(wrapAngle(v.az - h.az)) + Math.abs(v.el - h.el) + v.target.distanceTo(h.target) < 0.01 ? null : v
+    },
+    get settled() { return drawn && !raf && !tweens.size && pipeline.done },
     stage, pipeline, renderer, camera, controls,
     dispose() {
       stop()
@@ -589,10 +625,11 @@ export function createViewer(host, { onPick, onHover, onSelect, onArrange, onDra
       for (const t of [...tweens]) t.stop()
       sizes.disconnect(); sight.disconnect()
       document.removeEventListener('visibilitychange', onVisibility)
+      canvas.removeEventListener('webglcontextlost', lost)
       arranger.dispose(); controls.dispose()
       stage.dispose(); pipeline.dispose(); materials.dispose(); labels.dispose()
       renderer.dispose()
-      renderer.forceContextLoss()
+      if (!renderer.getContext().isContextLost()) renderer.forceContextLoss()
       canvas.remove(); tagLayer.remove()
     },
   }

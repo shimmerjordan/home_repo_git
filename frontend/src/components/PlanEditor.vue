@@ -671,6 +671,7 @@ defineExpose({ fitAll, aim, drop, draw: (kind) => { tool.value = kind } })
 .front { stroke: theme('colors.indigo.600'); stroke-width: 4; stroke-linecap: round; }
 .tools { @apply pointer-events-none absolute left-3 right-16 top-3 flex flex-wrap items-center gap-2; }
 .tools > * { pointer-events: auto; }
+.tools > .seg { @apply bg-slate-200; }          /* 压在图上: 底色不能透 */
 .zoom { @apply absolute top-3 flex flex-col gap-2; right: calc(.75rem + var(--side, 0px)); }
 .hintbar { @apply absolute left-3 top-3 flex max-w-[calc(100%-5rem)] flex-wrap items-center gap-x-1 rounded-xl border border-slate-200 bg-white py-1 pl-4 pr-1 text-sm text-slate-900; }
 </style>

@@ -11,8 +11,9 @@ import { countItems } from '../composables/places'
 import { useInventoryStore } from '../composables/useInventoryStore'
 import { useLocationEdits } from '../composables/useLocationEdits'
 import { useNav } from '../composables/useNav'
+import { Scene3D, useScene } from '../composables/useScene'
 import { useScenePrefs } from '../composables/useScenePrefs'
-import { fail } from '../composables/useToast'
+import { fail, notify } from '../composables/useToast'
 import FindBox from './FindBox.vue'
 import FurniturePicker from './FurniturePicker.vue'
 import Icon from './Icon.vue'
@@ -21,7 +22,6 @@ import LocationForm from './LocationForm.vue'
 import LocationTree from './LocationTree.vue'
 import MoreMenu from './MoreMenu.vue'
 import PlanEditor from './PlanEditor.vue'
-import Scene3D from './Scene3D.vue'
 
 const props = defineProps({ refreshKey: Number })
 const store = useInventoryStore()
@@ -48,18 +48,21 @@ async function reload() {
 }
 
 const edits = useLocationEdits(locations, items, reload)
-const { lowQuality, openAll, openRoomIds, homes, canPickHome, activeHomeId, pickHome, homeOf, reveal } = useScenePrefs(locations)
+const { lowQuality, held, autoScene, openAll, openRoomIds, homes, canPickHome, activeHomeId, pickHome, homeOf, reveal } = useScenePrefs(locations)
 const laidOut = computed(() => resolveLayout(locations.value))
 const counts = computed(() => countItems(locations.value, items.value))
 
 // ---- 看哪种画面 ----
 const MODES = [['3d', 'cube', '3D'], ['2d', 'space', '平面图'], ['both', 'split', '分屏']]
 const FOLDER = `${import.meta.env.BASE_URL}furniture/`
-const mode = ref('3d')
-try { mode.value = localStorage.getItem('storage.space.mode') || '3d' } catch {}
-watch(mode, (m) => { try { localStorage.setItem('storage.space.mode', m) } catch {} })
+// 旧设备先看平面图, 想看 3D 自己切, 切过一次就记住
+const FIRST = autoScene ? '3d' : '2d'
+const mode = ref(FIRST)
+try { mode.value = localStorage.getItem('storage.space.mode') || FIRST } catch {}
 const wide = window.matchMedia('(min-width: 1280px)')
-if (!MODES.some((m) => m[0] === mode.value) || (mode.value === 'both' && !wide.matches)) mode.value = '3d'
+if (!MODES.some((m) => m[0] === mode.value) || (mode.value === 'both' && !wide.matches)) mode.value = FIRST
+if (held.value && mode.value !== '2d') { mode.value = '2d'; notify('上次打开 3D 时页面卡住了，这次先用平面图') }
+watch(mode, (m) => { try { localStorage.setItem('storage.space.mode', m) } catch {} })
 // 第一次用到才建, 之后只是藏起来, 镜头和缩放都还在
 const opened = ref({})
 watch(mode, (m) => { opened.value = { ...opened.value, ...(m !== '2d' && { scene: true }), ...(m !== '3d' && { plan: true }) } }, { immediate: true })
@@ -70,7 +73,8 @@ const empty = computed(() => ready.value && !locations.value.some((l) => l.kind 
 
 // ---- 选中了什么 ----
 const picked = ref(null)            // { kind: 'location' | 'item', id }
-const scene = ref(null), sceneBox = ref(null)
+const { scene, holdScene, withScene } = useScene()          // 3D 还没打开过的话, 打开时直接带到最后要看的那样
+const sceneBox = ref(null)
 const plan = ref(null), planBox = ref(null)
 const side = ref(null)
 const item = computed(() => (picked.value?.kind === 'item' ? items.value.find((i) => i.id === picked.value.id) : null))
@@ -93,18 +97,19 @@ async function show(kind, id) {
     return at && scene.value?.bringIn(at, true)
   }
   select(kind, id)
-  if (mode.value === '2d' && kind === 'item') mode.value = '3d'        // 平面图上看不到单件东西
+  // 平面图上看不到单件东西, 换到 3D 去指。旧设备不硬切: 平面图会标出它放在哪件家具里
+  if (mode.value === '2d' && kind === 'item' && (autoScene || opened.value.scene)) mode.value = '3d'
   await nextTick()
-  if (kind === 'item') scene.value?.focusItem(id)
-  else if (loc.value?.kind === 'home') scene.value?.fitAll()
-  else scene.value?.focusLocation(id)
+  if (kind === 'item') withScene((s) => s.focusItem(id))
+  else if (loc.value?.kind === 'home') withScene((s) => s.fitAll())
+  else withScene((s) => s.focusLocation(id))
 }
 // 画面里点的。调整布局时点到柜子里的东西, 也算点中那个柜子
 function pickItem(id) {
   if (arranging.value) select('location', items.value.find((i) => i.id === id)?.location_id ?? null)
   else select('item', id)
 }
-function back() { select('location', null); if (!arranging.value) scene.value?.fitAll() }
+function back() { select('location', null); if (!arranging.value) withScene((s) => s.fitAll()) }
 
 // 选中位置里的东西, 按放在哪一层、哪个盒子分组
 const inside = computed(() => {
@@ -373,18 +378,19 @@ const rearrange = () => edits.rearrange(locations.value.filter((l) => activeHome
     <div class="split">
       <div :class="['views', mode === 'both' && 'pair']">
         <div v-if="opened.scene" v-show="mode !== '2d'" ref="sceneBox" class="view" :style="inset(mode === 'both' ? NONE : cover)">
-          <Scene3D ref="scene" height="100%" :locations="sceneLocations" :items="items" :active-home-id="activeHomeId" :low-quality="lowQuality"
+          <Scene3D v-if="ready" :ref="holdScene" height="100%" :locations="sceneLocations" :items="items" :active-home-id="activeHomeId" :low-quality="lowQuality"
                    :show-items-in-room-ids="openRoomIds" :selectable="arranging" :editable="arranging"
                    :selected-location-id="arranging ? loc?.id ?? null : null" :cover="mode === 'both' ? NONE : cover"
-                   :arrange="arrange" :keys="mode === '3d'"
+                   :arrange="arrange" :keys="mode === '3d'" has-plan
                    @select-location="select('location', $event)" @select-item="pickItem" @duplicate="duplicate" @remove="removePicked"
-                   @drag="onDrag" @cancel="draft = null">
+                   @drag="onDrag" @cancel="draft = null" @use-plan="mode = '2d'">
             <template #tools>
               <button type="button" class="scene-tool" :aria-pressed="full" :aria-label="full ? '退出全屏' : '全屏'" :title="full ? '退出全屏' : '全屏'" @click="setFull(!full)">
                 <Icon :name="full ? 'shrink' : 'expand'" /><span class="hidden sm:inline">{{ full ? '退出全屏' : '全屏' }}</span>
               </button>
             </template>
           </Scene3D>
+          <div v-else class="skeleton h-full"></div>
         </div>
         <div v-if="opened.plan" v-show="mode !== '3d'" ref="planBox" class="view" :style="inset(cover)">
           <PlanEditor ref="plan" :locations="laidOut" :active-home-id="activeHomeId" :selected-id="loc?.id ?? item?.location_id ?? null"

@@ -2,6 +2,9 @@
 // 3D 视图。画面和手势都在 scene3d/ 里, 这里只接线: 数据进去、事件出来, 加上画面上的几个按钮。
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
+import { isTouch } from '../composables/device'
+import { sceneCare } from '../composables/useScenePrefs'
+import { notify } from '../composables/useToast'
 import { createViewer } from '../scene3d/viewer'
 
 const props = defineProps({
@@ -22,12 +25,14 @@ const props = defineProps({
   showItemsInRoomIds: { type: Array, default: () => [] },
   activeHomeId: { type: Number, default: null },
   cover: { type: Object, default: null },                // { right, bottom }: 被浮着的面板压住多少像素
+  hasPlan: { type: Boolean, default: false },            // 旁边有平面图可以换过去
 })
-// drag: 开始拖、放下了。cancel: 从目录里拖进来的那件不要了
-const emit = defineEmits(['select-location', 'select-item', 'duplicate', 'remove', 'drag', 'cancel'])
+// drag: 开始拖、放下了。cancel: 从目录里拖进来的那件不要了。use-plan: 3D 画不了, 换成平面图
+const emit = defineEmits(['select-location', 'select-item', 'duplicate', 'remove', 'drag', 'cancel', 'use-plan'])
 
 const host = ref(null), tool = ref(null)
-const failed = ref(false)
+// boot: 正在准备 (或者让给另一页, 先收起来了) | on: 画着呢 | failed: 没有 WebGL | lost: 画布被系统收走, 自己重来也不行
+const phase = ref('boot')
 const sizing = ref(false), snap = ref(true), topDown = ref(false)
 const hover = ref(null)          // { name, x, y }
 const peeking = ref(false)
@@ -57,20 +62,26 @@ const wanted = computed(() => {
   return ids.length ? `item:${ids.join(',')}` : props.highlightLocationId ? `location:${props.highlightLocationId}` : ''
 })
 function applyHighlight() {
-  if (!viewer) return
-  sync()
   peeking.value = false
   const [kind, ids] = wanted.value.split(':')
   if (kind === 'item') focusItems(ids.split(',').map(Number))
   else if (kind === 'location') focusLocation(Number(ids))
-  else viewer.clearHighlight()
+  else if (ready(null)) viewer.clearHighlight()
 }
 
+// 最后一次要它带去看的。画面还没开的话开了再办; 收起来重开以后也靠它接着看。
 // 刚从平面图切过来时画布可能还是 0×0, 先量一次再取景。
-function ready() { sync(); viewer?.resize() }
+let doing = null
+function ready(work) {
+  doing = work
+  if (!viewer) return false
+  sync()
+  viewer.resize()
+  return true
+}
 
 function focusItems(ids) {
-  ready()
+  if (!ready(() => focusItems(ids))) return
   // 已经用完的东西不在画面里, 退一步带去它原来的位置
   if (!ids.some((id) => viewer.stage.homeOfItem(id))) {
     const home = (props.items || []).find((i) => ids.includes(i.id) && i.location_id)?.location_id
@@ -79,22 +90,23 @@ function focusItems(ids) {
   return viewer.focusItems(ids)
 }
 const focusItem = (id) => focusItems([id])
-const focusLocation = (id) => { ready(); return viewer?.focusLocation(id) }
+const focusLocation = (id) => { if (ready(() => focusLocation(id))) return viewer.focusLocation(id) }
 function fitAll() {
-  ready()
   topDown.value = false
-  if (peeking.value) { peeking.value = false; viewer?.clearHighlight() }
-  return viewer?.fitAll(true)
+  spot = null
+  if (!ready(null)) return
+  if (peeking.value) { peeking.value = false; viewer.clearHighlight() }
+  return viewer.fitAll(true)
 }
-function bringIn(id, closer) { ready(); viewer?.bringIn(id, closer) }
-function toggleTop() { topDown.value = !topDown.value; viewer.lookDown(topDown.value) }
+function bringIn(id, closer) { if (ready(() => bringIn(id, closer))) viewer.bringIn(id, closer) }
+function toggleTop() { if (!viewer) return; topDown.value = !topDown.value; viewer.lookDown(topDown.value) }
 
 function onPick(hit) {
   if (!hit) return
   emit(hit.type === 'item' ? 'select-item' : 'select-location', hit.id)
   if (props.selectable) return
   peeking.value = true
-  if (hit.type === 'item') viewer.focusItems([hit.id]); else viewer.focusLocation(hit.id)
+  if (hit.type === 'item') focusItem(hit.id); else focusLocation(hit.id)
 }
 function onPointerMove(e) {
   if (!hover.value) return
@@ -103,7 +115,7 @@ function onPointerMove(e) {
 }
 
 // ---- 摆家具 ----
-const turnRight = () => viewer.arranger.spinBy(90)
+const turnRight = () => viewer?.arranger.spinBy(90)
 // 从目录里拖进来的: 数据里先有了它 (编号是临时的), 从这里接着拖
 const carry = (id, ev) => { sync(); return !!viewer?.arranger.carry(id, ev) }
 const roomInView = () => viewer?.roomInView() ?? null
@@ -122,40 +134,104 @@ function onKey(e) {
   e.preventDefault()
 }
 
-let active = true
-onMounted(() => {
-  window.addEventListener('keydown', onKey)
+// ---- 打开、收起 ----
+let active = true, care = null, again = 0, worked = false
+let spot = null                  // 收起来之前看着哪儿, 再打开时接着看: { home, view }
+let drops = [], back = -Infinity // 最近一分钟里画布被收走的时刻, 上次回到前台的时刻
+
+function open() {
+  close()
+  phase.value = 'boot'
+  if (!active || document.hidden || !host.value?.clientWidth) return         // 这会儿看不见: 露出来的时候再开
+  care = sceneCare.open(close)
   try {
     viewer = createViewer(host.value, {
+      lite: props.lowQuality,
       onPick,
       onSelect: (id) => emit('select-location', id),
       onArrange: (changes, step) => props.arrange(changes, step),
       onDrag: (on) => { if (on) hover.value = null; emit('drag', on) },
       onCancel: (id) => { viewer.select(props.selectedLocationId); emit('cancel', id) },
       onHover: (hit) => { hover.value = hit ? { name: hit.name, x: hover.value?.x ?? -999, y: hover.value?.y ?? -999 } : null },
-      onDoubleClick: (hit) => { if (props.selectable && hit.type === 'location') viewer.focusLocation(hit.id) },
+      onDoubleClick: (hit) => { if (props.selectable && hit.type === 'location') focusLocation(hit.id) },
+      onReady,
+      onSettled: () => care.settled(),
+      onLost,
       corner: () => (tool.value ? [tool.value.offsetWidth + 20, tool.value.offsetHeight + 20] : null),
     })
   } catch (e) {
     console.warn('3D 画面启动失败', e)
-    failed.value = true
+    care.stop()
+    phase.value = worked ? 'lost' : 'failed'           // 刚才还能画的, 不是没有 WebGL, 是显存还没腾出来
     return
   }
-  viewer.setQuality(props.lowQuality)
+  viewer.arranger.setSnap(snap.value)
   viewer.setEditable(props.editable)
   viewer.setOpenRooms(props.showItemsInRoomIds || [])
   viewer.setCover(props.cover || {})
   sync()
+  if (spot && spot.home === props.activeHomeId) viewer.setView(spot.view); else topDown.value = false
   if (props.selectedLocationId != null) viewer.select(props.selectedLocationId)
-  if (wanted.value) applyHighlight()
+  if (doing) doing(); else if (wanted.value) applyHighlight()
+}
+function close() {
+  clearTimeout(again); again = 0
+  if (!viewer) return
+  const view = viewer.spot
+  spot = view && { home: props.activeHomeId, view }
+  viewer.dispose()
+  viewer = shown = null
+  care.stop()
+  phase.value = 'boot'
+  hover.value = null; sizing.value = false
+}
+// 搭屋子要占住页面一小会儿 (旧平板上将近一秒): 先让页面把别的画出来
+const wake = () => { if (!viewer && !again && phase.value === 'boot') again = setTimeout(open, 50) }
+function restart() { close(); phase.value = 'boot'; wake() }
+function onReady() {
+  phase.value = 'on'; worked = true
+  if (sceneCare.eased) { sceneCare.eased = false; notify('上次打开 3D 时页面卡住了，这次换成了省电画质') }
+}
+
+// 画布被系统收走了, 多半是显存不够。先把占着的都放掉, 再看要不要自己重来: 切到别的应用时收走的不算, 回来接着画;
+// 眼前收走的, 完整画质就换成省电的 (电脑上先照原样再试一次), 省电的也再试一次。还不行就停下来等人点。
+function onLost() {
+  close()
+  const now = performance.now()
+  if (document.hidden || !active) return
+  if (now - back > 3000) {
+    drops = [...drops.filter((t) => now - t < 60_000), now]
+    if (!props.lowQuality && (isTouch() || drops.length > 1)) {
+      drops = []
+      sceneCare.ease()                       // 画质一变, 下面会照新的重开
+      return notify('这台设备画 3D 有点吃力，换成了省电画质')
+    }
+    if (drops.length > 1) { phase.value = 'lost'; return }
+  }
+  again = setTimeout(open, 600)
+}
+function retry() { drops = []; restart() }
+
+const onVisible = () => { if (!document.hidden) { back = performance.now(); wake() } }
+const seen = new ResizeObserver(wake)                 // 从平面图切过来时, 大小从 0 变成有
+onMounted(() => {
+  window.addEventListener('keydown', onKey)
+  document.addEventListener('visibilitychange', onVisible)
+  seen.observe(host.value)
+  wake()
 })
-onActivated(() => { active = true; viewer?.setActive(true) })
+onActivated(() => { active = true; if (viewer) viewer.setActive(true); else wake() })
 onDeactivated(() => { active = false; viewer?.setActive(false) })
-onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); viewer?.dispose(); viewer = null })
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKey)
+  document.removeEventListener('visibilitychange', onVisible)
+  seen.disconnect()
+  close()
+})
 
 watch(fingerprint, sync)
 watch(wanted, applyHighlight)
-watch(() => props.lowQuality, (v) => viewer?.setQuality(v))
+watch(() => props.lowQuality, () => { if (phase.value !== 'failed') restart() })       // 两种画质用的东西全不一样, 重建一个
 watch(() => props.editable, (v) => { sizing.value = false; hover.value = null; viewer?.setEditable(v) })
 watch(() => props.selectedLocationId, (v) => { if (v == null || drawn.value) sizing.value = false; sync(); viewer?.select(v) })
 watch(() => (props.showItemsInRoomIds || []).join(','), () => viewer?.setOpenRooms(props.showItemsInRoomIds || []))
@@ -170,14 +246,19 @@ defineExpose({ focusItem, focusItems, focusLocation, fitAll, bringIn, carry, roo
   <div class="scene relative overflow-hidden" :style="{ height: cssHeight }" @pointermove="onPointerMove">
     <div ref="host" class="absolute inset-0"></div>
 
-    <div v-if="failed" class="absolute inset-0 grid place-items-center p-6 text-center">
+    <div v-if="phase === 'failed' || phase === 'lost'" class="absolute inset-0 grid place-items-center bg-[#e6e2da] p-6 text-center">
       <div class="max-w-xs text-sm leading-relaxed text-slate-600">
-        <p class="font-medium text-slate-800">这台设备打不开 3D 画面</p>
-        <p class="mt-1">浏览器没有启用 WebGL。换一个浏览器，或在「空间」页用平面图查看。</p>
+        <p class="font-medium text-slate-800">{{ phase === 'lost' ? '3D 画面停下来了' : '这台设备打不开 3D 画面' }}</p>
+        <p class="mt-1">{{ phase === 'lost' ? '内存不够，被系统关掉了。别的功能照常能用。' : '浏览器没有启用 WebGL。换一个浏览器，或在「空间」页用平面图查看。' }}</p>
+        <div v-if="phase === 'lost' || hasPlan" class="mt-3 flex justify-center gap-2">
+          <button v-if="phase === 'lost'" type="button" class="btn btn-secondary" @click="retry">再试一次</button>
+          <button v-if="hasPlan" type="button" class="btn btn-secondary" @click="emit('use-plan')">看平面图</button>
+        </div>
       </div>
     </div>
 
     <template v-else>
+      <p v-if="phase === 'boot'" class="booting" role="status">正在准备 3D 画面…</p>
       <div v-if="hover" class="scene-hint" :style="{ left: hover.x + 14 + 'px', top: hover.y + 14 + 'px' }">{{ hover.name }}</div>
 
       <div ref="tool" class="absolute right-3 top-3 flex gap-2">
@@ -195,7 +276,7 @@ defineExpose({ focusItem, focusItems, focusLocation, fitAll, bringIn, carry, roo
 
       <div v-if="chosen" class="scene-bar" role="toolbar" :aria-label="`摆放「${chosen.name}」`">
         <button type="button" @click="turnRight"><Icon name="rotate" />转 90°</button>
-        <button v-if="inRoom" type="button" @click="viewer.arranger.backToWall()"><Icon name="wall" />靠墙</button>
+        <button v-if="inRoom" type="button" @click="viewer?.arranger.backToWall()"><Icon name="wall" />靠墙</button>
         <button v-if="!drawn" type="button" :aria-pressed="sizing" @click="sizing = !sizing"><Icon name="scale" />尺寸</button>
         <button v-if="!isRoom" type="button" @click="emit('duplicate')"><Icon name="copy" />复制</button>
         <button type="button" @click="emit('remove')"><Icon name="trash" />删除</button>
@@ -208,6 +289,9 @@ defineExpose({ focusItem, focusItems, focusLocation, fitAll, bringIn, carry, roo
 
 <style scoped>
 .scene { background: #e6e2da; }
+/* 准备得快就不闪这一句 */
+.booting { @apply pointer-events-none absolute inset-0 grid place-items-center text-sm text-slate-600; animation: booting .2s .5s both; }
+@keyframes booting { from { opacity: 0; } }
 .scene :deep(.scene-tool), .scene-tool {
   @apply inline-flex items-center justify-center gap-1.5 rounded-lg bg-white/95 px-3 text-sm font-medium text-slate-800 transition-colors duration-150 select-none hover:bg-white active:bg-slate-100;
   min-height: 44px;

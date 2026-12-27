@@ -12,7 +12,6 @@ import { createViewer } from '/src/scene3d/viewer.js'
 const only = new URLSearchParams(location.search).get('only')?.split(',')
 const host = document.getElementById('host'), viewer = createViewer(host), RAD = Math.PI / 180
 const W = 320, H = 240
-viewer.setQuality(false)
 const frame = () => new Promise((r) => setTimeout(r, 15))
 
 for (const { key, name, kind, geometry: g } of CATALOG.flatMap((c) => c.items)) {
