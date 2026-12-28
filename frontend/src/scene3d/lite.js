@@ -51,7 +51,7 @@ export function createLitePipeline({ canvas, scene, camera, onLost, onChange, on
     geo.addEventListener('dispose', function forget() { geo.removeEventListener('dispose', forget); known.delete(geo); gone.push(id) })
     return id
   }
-  function gather() {
+  function gather(move = []) {
     const shapes = []
     let n = 0, moved = regrow, marked = false
     regrow = false
@@ -67,12 +67,18 @@ export function createLitePipeline({ canvas, scene, camera, onLost, onChange, on
     })
     if (list.length > n) { list.length = marks.length = n; moved = true }
     const out = { shapes, gone: gone.splice(0) }
-    if (moved) out.stock = { list, at: at.slice(0, n * 16), sphere: bounds }
+    if (moved) {
+      const copy = at.slice(0, n * 16)
+      out.stock = { list, at: copy, sphere: bounds }
+      move.push(copy.buffer)
+    }
     if (moved || marked) out.marks = marks
     if (letters && letters.version !== lettersAt) {
       const c = letters.image
       lettersAt = letters.version
-      out.textures = [{ name: 'print', width: c.width, height: c.height, data: c.getContext('2d').getImageData(0, 0, c.width, c.height).data }]
+      const { data } = c.getContext('2d').getImageData(0, 0, c.width, c.height)
+      out.textures = [{ name: 'print', width: c.width, height: c.height, data }]
+      move.push(data.buffer)
     }
     return out
   }
@@ -82,10 +88,12 @@ export function createLitePipeline({ canvas, scene, camera, onLost, onChange, on
     const img = new Image()
     img.onload = () => {
       if (closed) return
-      const c = document.createElement('canvas'), k = (c.width = img.naturalWidth, c.height = img.naturalHeight, c.getContext('2d', { willReadFrequently: true }))
+      const w = img.naturalWidth, h = img.naturalHeight
+      const c = document.createElement('canvas'), k = (c.width = w, c.height = h, c.getContext('2d', { willReadFrequently: true }))
       k.drawImage(img, 0, 0)
-      const { data } = k.getImageData(0, 0, c.width, c.height)
-      send({ textures: [{ name, width: c.width, height: c.height, data }] }, [data.buffer])
+      const { data } = k.getImageData(0, 0, w, h)
+      c.width = c.height = 0
+      send({ textures: [{ name, width: w, height: h, data }] }, [data.buffer])
       onChange()
     }
     img.src = url
@@ -97,12 +105,12 @@ export function createLitePipeline({ canvas, scene, camera, onLost, onChange, on
   let fresh = true, remark = false, still = false      // 有没有新东西要画; 是不是只换了描边; 停下来了没有
   let job = null, waiting = false, finished = false, silent = 0
 
-  function hire(parcel) {
+  function hire(parcel, move) {
     const { w, h, tall } = size, full = Math.min(window.devicePixelRatio || 1, 2), grid = full > 1.2 ? 2 : 1
     const k = Math.min(full / grid, Math.sqrt((still && grid < 2 ? 2 : 1) * PIXELS / (w * h)))
     vp.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
     job = { id: (job?.id || 0) + 1, still, w: Math.max(1, Math.round(w * k)), h: Math.max(1, Math.round(h * k)), tall, grid, gain: exposure, view: { vp: vp.elements, eye: camera.position.toArray(), pixel: 2 * Math.tan(camera.fov * Math.PI / 360) } }
-    send({ ...parcel, job })
+    send({ ...parcel, job }, move)
     job.camera = camera.matrixWorldInverse.clone(); job.lens = camera.projectionMatrix.clone()
     waiting = !still; finished = fresh = remark = false
     silent = 0
@@ -142,9 +150,9 @@ export function createLitePipeline({ canvas, scene, camera, onLost, onChange, on
     // 手里那份动着的还没画完就先等等, 下一帧再交最新的; 停下来慢慢攒的那种随时可以打断
     composite(pulse, again) {
       if (waiting || !size || !(fresh || again || remark)) return
-      const parcel = gather()
-      if (fresh || again || parcel.stock || parcel.textures) hire(parcel)
-      else { remark = false; if (parcel.marks) send(parcel) }
+      const move = [], parcel = gather(move)
+      if (fresh || again || parcel.stock || parcel.textures) hire(parcel, move)
+      else { remark = false; if (parcel.marks) send(parcel, move) }
     },
 
     dispose() {

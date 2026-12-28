@@ -67,7 +67,7 @@ export function createViewer(host, { lite = false, onPick, onHover, onSelect, on
   let raf = 0, last = 0, inLoop = false, disposed = false
   let pageVisible = !document.hidden, inView = true, active = true
   let ready = false, drawn = false, settled = false        // 着色器编好了、画出过东西、停下来过
-  let dirty = true, marksDirty = true, repaint = false, lastMove = 0, pulseUntil = 0, ghostsStale = false
+  let dirty = true, marksDirty = true, repaint = false, layoutDirty = true, lastMove = 0, pulseUntil = 0, ghostsStale = false
   const lastPose = new THREE.Matrix4(), tweens = new Set()
 
   const canRender = () => ready && !disposed && pageVisible && inView && active && canvas.width > 1
@@ -120,6 +120,7 @@ export function createViewer(host, { lite = false, onPick, onHover, onSelect, on
       const alive = stage.step(dt)
       if (alive) arranger.refresh()                // 柜门在动、箱子在往外抽, 把手要跟上
       if (alive || dirty) pipeline.touch()
+      const wasDirty = dirty, wasMarks = marksDirty, wasRepaint = repaint
       if (moved || alive || dirty) {
         pipeline.direct()
         lastMove = now; marksDirty = true; dirty = false
@@ -131,8 +132,12 @@ export function createViewer(host, { lite = false, onPick, onHover, onSelect, on
       exposure()
       pipeline.composite(pulse(now), repaint)
       repaint = false
-      placeTags()
-      arranger.place()
+      // 省电画质停下来攒光时, 新图到了会走 onShown 刷新标签和把手; 没动的时候不必每帧空跑一遍
+      if (!lite || moved || alive || wasDirty || dirty || wasMarks || wasRepaint || layoutDirty) {
+        layoutDirty = false
+        placeTags()
+        arranger.place()
+      }
       busy = moved || alive || dirty || ghostsStale || tweens.size > 0 || !pipeline.done || now < pulseUntil
     } finally { inLoop = false }
     if (busy) wake(); else last = 0
@@ -267,6 +272,7 @@ export function createViewer(host, { lite = false, onPick, onHover, onSelect, on
   function setCover({ right = 0, bottom = 0 } = {}) {
     if (right === cover.right && bottom === cover.bottom) return
     cover = { right, bottom }
+    layoutDirty = true
     if (selected != null && arranger.on) bringIn(selected)
     wake()
   }
@@ -414,6 +420,7 @@ export function createViewer(host, { lite = false, onPick, onHover, onSelect, on
     return el
   }
   function refreshTags() {
+    layoutDirty = true
     tagLayer.replaceChildren()
     tags = []
     for (const r of stage.recs.values()) {

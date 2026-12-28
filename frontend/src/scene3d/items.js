@@ -229,9 +229,13 @@ export function stock(slots, items, { must = new Set(), taken = [] } = {}) {
   const used = slots.map((_, i) => [...(taken[i] || [])])
   const rest = all.filter((t) => {
     if (t.item.pos_x == null && t.item.pos_z == null) return true
-    const i = slots.findIndex((s) => fit(t, s.x1 - s.x0, s.h, s.z1 - s.z0))
+    let i = -1, p = null
+    for (let k = 0; k < slots.length; k++) {
+      const s = slots[k], fitted = fit(t, s.x1 - s.x0, s.h, s.z1 - s.z0)
+      if (fitted) { i = k; p = fitted; break }
+    }
     if (i < 0) return true
-    const s = slots[i], p = fit(t, s.x1 - s.x0, s.h, s.z1 - s.z0)
+    const s = slots[i]
     const inside = (v, a, b, half) => Math.min(Math.max(v, a + half), Math.max(a + half, b - half))
     const x = inside(t.item.pos_x || 0, s.x0, s.x1, p.w / 2), z = inside(t.item.pos_z || 0, s.z0, s.z1, p.d / 2)
     put({ slot: s }, t, p, x, s.y, z)
@@ -240,9 +244,15 @@ export function stock(slots, items, { must = new Set(), taken = [] } = {}) {
   })
 
   slots.forEach((slot, i) => {
-    let free = [[slot.x0, slot.x1]]
-    for (const [a, b] of used[i]) free = free.flatMap(([p, q]) => [[p, Math.min(q, a)], [Math.max(p, b), q]])
-    for (const [x0, x1] of free) if (x1 - x0 > 0.03) bays.push({ slot, x0, x1, w: x1 - x0, d: slot.z1 - slot.z0, h: slot.h, rows: [] })
+    const taken = used[i].filter(([a, b]) => b > a).sort((u, v) => u[0] - v[0])
+    let cursor = slot.x0
+    for (const [a, b] of taken) {
+      if (a >= slot.x1) break
+      if (a - cursor > 0.03) bays.push({ slot, x0: cursor, x1: a, w: a - cursor, d: slot.z1 - slot.z0, h: slot.h, rows: [] })
+      if (b > cursor) cursor = b
+      if (cursor >= slot.x1) break
+    }
+    if (slot.x1 - cursor > 0.03) bays.push({ slot, x0: cursor, x1: slot.x1, w: slot.x1 - cursor, d: slot.z1 - slot.z0, h: slot.h, rows: [] })
   })
 
   // 挂衣杆: 衣服挂上去, 下面剩多高算多高
