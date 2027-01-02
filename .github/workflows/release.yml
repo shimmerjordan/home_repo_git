@@ -1,6 +1,6 @@
 # 手动发布一版: 测试 → 构建多架构镜像推 GHCR → 建 Release (附两份 compose)。
 #
-#   Actions 页 → 发布 → Run workflow。三个输入都有默认值, 通常直接跑。
+#   Actions 页 → 发布 → Run workflow。所有输入都有默认值, 直接跑即发布正式版并把 latest 指向它。
 #
 # ── 版本号来自 CHANGELOG.md, 不来自 tag ────────────────────────────────
 # `scripts/version.sh` 取所有 `## ` 标题里最大的版本号。**tag 是发布的结果而不是
@@ -35,10 +35,14 @@ on:
         description: '这个版本号已经发过了怎么办'
         type: choice
         options:
-          - pre          # 自动加 -pre.N 发一个新的 (默认, 不动已发布的东西)
-          - overwrite    # 覆盖: tag 移到当前 commit, Release 与镜像 tag 一并顶掉
+          - overwrite    # 覆盖: tag 移到当前 commit, Release 与镜像 tag 一并顶掉 (默认, 会同步移动 latest)
+          - pre          # 自动加 -pre.N 发一个新的 (不动已发布的东西, 不移动 latest)
           - fail         # 直接失败
-        default: pre
+        default: overwrite
+      move_latest:
+        description: '把 latest 镜像和 Latest Release 指向本次发布? (预发布或低于现存最大正式版时不移动)'
+        type: boolean
+        default: true
 
 # 一次发布跑到一半不该被顶掉 —— 中途取消会留下半成品镜像 tag / Release。
 # 撞车时排队等前一个跑完。
@@ -68,6 +72,8 @@ jobs:
         id: meta
         env:
           VERSION_IN: ${{ github.event.inputs.version }}
+          ON_CONFLICT: ${{ inputs.on_conflict }}
+          MOVE_LATEST_IN: ${{ inputs.move_latest }}
           REPO_IN: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -93,7 +99,7 @@ jobs:
           # 内联进 workflow 的话必然各改各的。
           # 不用 eval: 那是对脚本输出做求值, 而输出里的值来自 git tag 名。
           # 显式取四个键, 多几行换掉一个没必要的注入面。
-          RV="$(./scripts/resolve-version.sh "${VERSION}" "${{ inputs.on_conflict }}")"
+          RV="$(./scripts/resolve-version.sh "${VERSION}" "${ON_CONFLICT}")"
           VERSION="$(printf '%s\n' "$RV" | sed -n 's/^version=//p')"
           VTAG="$(printf '%s\n' "$RV" | sed -n 's/^vtag=//p')"
           PRERELEASE="$(printf '%s\n' "$RV" | sed -n 's/^prerelease=//p')"
@@ -111,7 +117,7 @@ jobs:
               | sort -V | tail -1
           )"
           MOVE_LATEST=false
-          if [ "${PRERELEASE}" = false ] && [ "${HIGHEST}" = "${VERSION}" ]; then
+          if [ "${MOVE_LATEST_IN}" = true ] && [ "${PRERELEASE}" = false ] && [ "${HIGHEST}" = "${VERSION}" ]; then
             MOVE_LATEST=true
           fi
 
@@ -131,7 +137,7 @@ jobs:
             echo "__TAGS_EOF__"
           } >> "$GITHUB_OUTPUT"
 
-          echo "版本=${VERSION} 预发布=${PRERELEASE} 移动latest=${MOVE_LATEST} (现存最大=${HIGHEST})"
+          echo "版本=${VERSION} 预发布=${PRERELEASE} 冲突策略=${ON_CONFLICT} 勾选latest=${MOVE_LATEST_IN} 移动latest=${MOVE_LATEST} (现存最大=${HIGHEST})"
 
       - uses: docker/setup-qemu-action@v3
         with:

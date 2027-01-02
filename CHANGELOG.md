@@ -2,6 +2,29 @@
 
 早期版本 (v0.1 ~ v0.6) 及完整历史见 [GitHub Releases](https://github.com/shimmerjordan/home_repo_git/releases)。
 
+## v1.0.3 修复旧平板打开 3D 爆内存强杀
+
+在 iPad 第 6 代 (iPadOS 17.7.12) 真机上用 USB 拉 Jetsam 日志和网页检查器定位出根因: v1.0.0 / v1.0.1 / v1.0.2
+都是 `WebContent` 堆内存冲到 1450 MB 被系统强杀 (`WebKit.GPU` 仅 13–34 MB)。真正的原因在
+`scene3d/items.js` 的 `stock()`: 扣减已占区间时 `free = free.flatMap(...)` 没有丢掉空段, 箱子里有 24 件
+带 `pos_x`/`pos_z` 的物品 (25 个副本) 直接滚出 2^25 个区间数组。
+
+数据和接口都没变, 直接换镜像。
+
+### 修复与优化
+
+- **修复打开 3D 卡死/闪退** (`scene3d/items.js`): 空余区间改成排序合并后取补集 (O(N log N)), 同时避免重复空段、
+  越界和重复 `fit()` 计算, 并补上回归单测 (`test/items.test.js`)
+- **省电画质内存与传输优化** (`scene3d/lite.js`、`scene3d/viewer.js`): `stock.at` 和 `print` 图集改走
+  transfer 零拷贝; 小贴图读完立刻释放临时画布; 停稳攒光期间不再每帧空跑 `placeTags()` / `arranger.place()`
+- **真机实测结果**: 修复后 iPad 第 6 代上省电画质和完整 WebGL2 画质都能正常打开; 省电画质冷启更快、不占显存,
+  继续作为旧设备默认档 (`docs/architecture.md` 已同步修正原因说明)
+
+### 发布流水线
+
+- `Actions → 发布` 的 `on_conflict` 默认改为 `overwrite`, 并新增默认勾选的 `move_latest` 开关, 默认运行即可
+  发布正式版并同步把 `:latest` 指向本次构建
+
 ## v1.0.2 旧平板的 3D 不再用显卡
 
 v1.0.1 在第 6 代 iPad 上, 别的页面都能用了, 但一点「显示 3D 画面」还是整页卡死。显存已经压到原来的
